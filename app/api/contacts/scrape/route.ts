@@ -7,6 +7,7 @@ import { findContactsByEmail, findContactsByName } from "../../../lib/contact-de
 import {
   collectPhoneOwners,
   extractBodiesFromPayload,
+  hasOneToOneSignatureSource,
   internalEmployeesFromContacts,
   isAutoReply,
   mergeSignatureParses,
@@ -350,10 +351,14 @@ ${e.body}
         else if (byName.status === "many" || byName.status === "error") continue;
       }
 
+      const senderParses = parsesBySender.get(personEmail) || [];
       const signatureDecision = signatureFieldUpdates(
-        mergeSignatureParses(parsesBySender.get(personEmail) || []),
+        mergeSignatureParses(senderParses),
         contact || {}
       );
+      // Group, list, and hidden-blast mail is parsed as multi_party and contributes
+      // no body. Do not keep an address the model still returned from that mail.
+      const signatureAddress = hasOneToOneSignatureSource(senderParses) ? person.address : null;
 
       if (!contact) {
         // ── New contact — must pass ALL quality gates ──
@@ -373,7 +378,7 @@ ${e.body}
             phone: signatureDecision.updates.phone || null,
             phones: signatureDecision.updates.phones || null,
             all_phones: signatureDecision.updates.all_phones || null,
-            home_address: person.address || null,
+            home_address: signatureAddress || null,
             last_emailed_at: lastEmailDate,
             email_count: emailCount,
             last_synced_at: new Date().toISOString(),
@@ -387,7 +392,7 @@ ${e.body}
             email: personEmail,
             phone: signatureDecision.updates.phone || null,
             phones: signatureDecision.googlePhones,
-            address: person.address,
+            address: signatureAddress,
           });
 
           if (googleResourceName) {
@@ -453,14 +458,14 @@ ${e.body}
         logs.push({ field_updated: "email", old_value: null, new_value: personEmail });
       }
 
-      if (person.address?.streetAddress && personWasSender) {
+      if (signatureAddress?.streetAddress && personWasSender) {
         const existingAddr = contact.home_address;
         const missingAddr = !existingAddr || !existingAddr.streetAddress;
-        const missingCity = existingAddr && !existingAddr.city && person.address.city;
-        const missingZip = existingAddr && !existingAddr.zip && person.address.zip;
+        const missingCity = existingAddr && !existingAddr.city && signatureAddress.city;
+        const missingZip = existingAddr && !existingAddr.zip && signatureAddress.zip;
 
         if (missingAddr || missingCity || missingZip) {
-          const merged = { ...(existingAddr || {}), ...person.address };
+          const merged = { ...(existingAddr || {}), ...signatureAddress };
           updates.home_address = merged;
           logs.push({
             field_updated: "home_address",
