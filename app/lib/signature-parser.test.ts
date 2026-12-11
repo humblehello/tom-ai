@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { insertDecision, type ExistingContactLookup } from "./contact-dedupe";
+import { buildAccountIdentity } from "./owner-block";
 import { auditContactPhones } from "./phone-audit";
 import { phoneDisplayLabel } from "./phone-label";
 import {
@@ -659,5 +660,45 @@ describe("duplicate contacts", () => {
 
     const kirkNumber = report.sharedNumbers.find((hit) => hit.phone === "(214) 796-4212");
     assert.equal(kirkNumber?.differentPeople, true);
+  });
+});
+
+describe("account owner signature is not the other person's", () => {
+  const identity = buildAccountIdentity({
+    ownerName: "Thomas Rector",
+    ownerEmail: "tom@thumbprint.com",
+    contacts: [
+      {
+        full_name: "Thomas Rector",
+        email: "tom@thumbprint.com",
+        is_self: true,
+        phone: "317-731-3585",
+        phones: [{ number: "317-703-3449", label: "office" }],
+      },
+      { full_name: "Molly Richardson", email: "molly@thumbprint.com", phone: "317-703-3449" },
+    ],
+  });
+
+  it("does not keep Tom's mobile, the company main line, or a staff signature line", () => {
+    const parsed = parseSenderSignature({
+      bodyText: `Jennifer Seavers
+Acme
+CEO / Thomas Rector
+Office: (317) 703-3449
+M 317.731.3585
+Molly Richardson | Assistant General Manager
+`,
+      senderName: "Jennifer Seavers",
+      senderEmail: "jennifer@example.com",
+      headers: [{ name: "From", value: "Jennifer Seavers <jennifer@example.com>" }],
+      accountIdentity: identity,
+    });
+    assert.equal(parsed.acceptedPhones.length, 0);
+    assert.equal(parsed.job_title, null);
+    assert.equal(parsed.company, null);
+    const update = signatureFieldUpdates(parsed, {});
+    assert.equal(update.updates.phone, undefined);
+    assert.equal(update.updates.job_title, undefined);
+    assert.equal(update.googlePhones.length, 0);
   });
 });

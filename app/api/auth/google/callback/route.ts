@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { findContactsByEmail } from "../../../../lib/contact-dedupe";
+import { keptRefreshToken, SESSION_COOKIE, sessionCookieOptions } from "../../../../lib/session";
 
 export async function GET(req: NextRequest) {
   const supabase = createClient(
@@ -9,9 +11,14 @@ export async function GET(req: NextRequest) {
 
   const { searchParams } = new URL(req.url);
   const code = searchParams.get("code");
+  const state = searchParams.get("state");
+  const storedState = req.cookies.get("oauth_state")?.value;
 
   if (!code) {
     return NextResponse.redirect(new URL("/connect?error=no_code", req.url));
+  }
+  if (!state || !storedState || state !== storedState) {
+    return NextResponse.redirect(new URL("/connect?error=invalid_state", req.url));
   }
 
   try {
@@ -44,7 +51,7 @@ export async function GET(req: NextRequest) {
     let company = null;
     let jobTitle = null;
     let city = null;
-    let state = null;
+    let homeState = null;
     let addr: any = null;
 
     try {
@@ -65,7 +72,7 @@ export async function GET(req: NextRequest) {
       addr = peopleData.addresses?.[0];
       if (addr) {
         city = addr.city || null;
-        state = addr.region || null;
+        homeState = addr.region || null;
       }
     } catch (e) {
       // Don't fail login if People API fails
@@ -78,7 +85,7 @@ export async function GET(req: NextRequest) {
     // First check if user exists
     const { data: existingUser } = await supabase
       .from("tom_users")
-      .select("id, company, city, state, onboarding_complete")
+      .select("id, company, city, state, onboarding_complete, refresh_token")
       .eq("google_id", googleUser.id)
       .single();
 
@@ -86,16 +93,30 @@ export async function GET(req: NextRequest) {
     const trialEndsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
     const isNewUser = !existingUser;
 
+    const refreshToken = keptRefreshToken(existingUser?.refresh_token, tokens.refresh_token);
+    const consentRetried = req.cookies.get("oauth_consent_retry")?.value === "1";
+    // Google only returns a refresh token on the first consent. If this
+    // account has none stored, ask once. Do not write an empty token over
+    // one that is already saved.
+    if (!refreshToken && !consentRetried) {
+      const retry = NextResponse.redirect(new URL("/api/auth/google?consent=1", req.url));
+      retry.cookies.set("oauth_state", "", {
+        ...sessionCookieOptions(req.nextUrl.protocol === "https:"),
+        maxAge: 0,
+      });
+      return retry;
+    }
+
     const upsertData: any = {
       google_id: googleUser.id,
       email: googleUser.email,
       name: googleUser.name,
       avatar: googleUser.picture,
       access_token: tokens.access_token,
-      refresh_token: tokens.refresh_token,
       access_token_expires_at: expiresAt,
       scopes: tokens.scope,
       updated_at: new Date().toISOString(),
+      ...(refreshToken ? { refresh_token: refreshToken } : {}),
       ...(isNewUser && {
         plan: "trial",
         trial_ends_at: trialEndsAt,
@@ -105,7 +126,7 @@ export async function GET(req: NextRequest) {
     // Only set company/city/state from Google if not already manually set
     if (!existingUser?.company && company) upsertData.company = company;
     if (!existingUser?.city && city) upsertData.city = city;
-    if (!existingUser?.state && state) upsertData.state = state;
+    if (!existingUser?.state && homeState) upsertData.state = homeState;
 
     const { data: user, error } = await supabase
       .from("tom_users")
@@ -120,35 +141,32 @@ export async function GET(req: NextRequest) {
 
     // ── Upsert self-contact row ──
     try {
-      // First check if a contact already exists with the user's email
-      const { data: existingByEmail } = await supabase
-        .from("tom_contacts")
-        .select("id")
-        .eq("user_id", user.id)
-        .eq("email", googleUser.email)
-        .maybeSingle();
-
-      if (existingByEmail) {
-        // Just flag the existing contact as self
+      // maybeSingle() hides an email that is already on two rows and then
+      // inserts another. Look the address up, including all_emails, and
+      // only create a self row when nobody has it.
+      const byEmail = await findContactsByEmail(supabase, user.id, googleUser.email, "id");
+      if (byEmail.status === "one") {
         await supabase
           .from("tom_contacts")
           .update({ is_self: true })
-          .eq("id", existingByEmail.id);
-      } else {
-        // Check if already have a self contact
-        const { data: existingSelf } = await supabase
+          .eq("id", byEmail.contact.id);
+      } else if (byEmail.status === "none") {
+        const selfLookup = await supabase
           .from("tom_contacts")
           .select("id")
           .eq("user_id", user.id)
           .eq("is_self", true)
-          .maybeSingle();
+          .limit(2);
+        const existingSelf = !selfLookup.error && (selfLookup.data || []).length === 1
+          ? selfLookup.data[0]
+          : null;
 
-        if (!existingSelf) {
+        if (!existingSelf && !selfLookup.error && (selfLookup.data || []).length === 0) {
           // No match by email, no existing self — create one
-          const selfAddress = (city || state) ? {
+          const selfAddress = (city || homeState) ? {
             streetAddress: addr?.streetAddress || null,
             city: city,
-            region: state,
+            region: homeState,
             postalCode: addr?.postalCode || null,
             country: addr?.country || "US",
           } : null;
@@ -173,12 +191,10 @@ export async function GET(req: NextRequest) {
 
     const destination = user.onboarding_complete ? "/dashboard" : "/onboarding";
     const response = NextResponse.redirect(new URL(destination, req.url));
-    response.cookies.set("tom_session", user.id, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      maxAge: 60 * 60 * 24 * 30,
-      path: "/",
-    });
+    const secure = req.nextUrl.protocol === "https:";
+    response.cookies.set(SESSION_COOKIE, user.id, sessionCookieOptions(secure));
+    response.cookies.set("oauth_state", "", { ...sessionCookieOptions(secure), maxAge: 0 });
+    response.cookies.set("oauth_consent_retry", "", { ...sessionCookieOptions(secure), maxAge: 0 });
 
     return response;
   } catch (err) {

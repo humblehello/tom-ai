@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createClient } from "@supabase/supabase-js";
+import { emailWriteBlocked, findContactsByEmail } from "../../../lib/contact-dedupe";
 import { createGoogleContact } from "../../../lib/googleContacts";
 import { getValidAccessToken } from "../../../lib/google";
 
@@ -25,13 +26,30 @@ export async function POST(req: NextRequest) {
 
   if (!user?.email) return NextResponse.json({ error: "User not found" }, { status: 404 });
 
-  // Upsert self contact — match on user_id + is_self
-  const { data: existing } = await supabase
+  // Match the existing self row, or the row that already has this email.
+  // maybeSingle() returns no row when two self rows exist; that must not insert a third.
+  const selfLookup = await supabase
     .from("tom_contacts")
     .select("id, google_resource_name")
     .eq("user_id", userId)
     .eq("is_self", true)
-    .maybeSingle();
+    .limit(2);
+  if (selfLookup.error || (selfLookup.data || []).length > 1) {
+    return NextResponse.json({ error: "Self contact is ambiguous" }, { status: 409 });
+  }
+  let existing = selfLookup.data?.[0] || null;
+  if (!existing) {
+    const byEmail = await findContactsByEmail(supabase, userId, user.email, "id, google_resource_name");
+    if (byEmail.status === "one") {
+      existing = {
+        id: byEmail.contact.id,
+        google_resource_name: (byEmail.contact as { google_resource_name?: string | null }).google_resource_name ?? null,
+      };
+    }
+    else if (byEmail.status !== "none") {
+      return NextResponse.json({ error: "Email already belongs to more than one contact" }, { status: 409 });
+    }
+  }
 
   const payload = {
     user_id: userId,
@@ -49,6 +67,12 @@ export async function POST(req: NextRequest) {
     is_self: true,
     last_synced_at: new Date().toISOString(),
   };
+
+  for (const field of ["work_email", "personal_email"] as const) {
+    if (!payload[field]) continue;
+    const owners = await findContactsByEmail(supabase, userId, payload[field]);
+    if (emailWriteBlocked(owners, existing?.id)) delete payload[field];
+  }
 
   let contactId: string;
 
