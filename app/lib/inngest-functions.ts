@@ -4,6 +4,7 @@ import { getValidAccessToken, getHumbleHelloAccessToken } from "./google";
 import { scoreAllContacts } from "./relationship-scorer";
 import { createClickTrackingUrl } from "./campaign-tracking";
 import { emailAssignmentDecision, fillBlankFields } from "./contactFieldPolicy";
+import { findContactsByName } from "./contact-dedupe";
 import { findContactsWithEmail, insertContact, selectContacts, updateContact } from "./contactWrite";
 
 const supabase = createClient(
@@ -853,13 +854,10 @@ async function saveContactDirect(contact: any, userId: string): Promise<"importe
         return "skipped";
       }
     } else {
-      const { data: existing } = await supabase
-        .from("tom_contacts")
-        .select("id")
-        .eq("user_id", userId)
-        .ilike("full_name", contact.full_name.trim())
-        .maybeSingle();
-      if (existing) return "skipped";
+      // maybeSingle() returns no row when two people share the name, and the
+      // old code then inserted a third. Any existing name, or a failed lookup, skips.
+      const found = await findContactsByName(supabase, userId, contact.full_name.trim(), "id");
+      if (found.status !== "none") return "skipped";
     }
     const insertedRow = {
       user_id: userId,
