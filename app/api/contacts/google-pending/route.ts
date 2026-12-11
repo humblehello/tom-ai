@@ -5,6 +5,7 @@ import { emailAssignmentDecision, normalizeEmail } from "../../../lib/contactFie
 import { findContactsWithEmail } from "../../../lib/contactWrite";
 import { applyGoogleToExisting, createFromGoogle, loadContactById, loadContactByResource } from "../../../lib/googleContactSync";
 import { getValidAccessToken } from "../../../lib/google";
+import { loadAccountIdentity } from "../../../lib/owner-block";
 
 export const dynamic = "force-dynamic";
 
@@ -45,6 +46,7 @@ async function approveOneGooglePending(userId: string, c: any): Promise<"approve
     birthday: c.birthday,
   };
   const phonesArray = c.phone ? [{ number: c.phone, type: "cell", primary: true }] : [];
+  const identity = await loadAccountIdentity(supabase, userId);
 
   if (decision === "same_person" && owners[0]) {
     const { data: linked } = await loadContactById(supabase, userId, owners[0].id);
@@ -52,7 +54,7 @@ async function approveOneGooglePending(userId: string, c: any): Promise<"approve
     if (linked.google_resource_name && linked.google_resource_name !== c.google_resource_name) return "skipped";
     await applyGoogleToExisting(
       supabase, userId, accessToken, linked, c.google_resource_name, incoming,
-      c.all_emails || [], c.all_phones || [], phonesArray, null
+      c.all_emails || [], c.all_phones || [], phonesArray, null, identity
     );
     return "approved";
   }
@@ -63,7 +65,7 @@ async function approveOneGooglePending(userId: string, c: any): Promise<"approve
   if (existing) {
     await applyGoogleToExisting(
       supabase, userId, accessToken, existing, c.google_resource_name, incoming,
-      c.all_emails || [], c.all_phones || [], phonesArray, null
+      c.all_emails || [], c.all_phones || [], phonesArray, null, identity
     );
     return "approved";
   }
@@ -79,7 +81,7 @@ async function approveOneGooglePending(userId: string, c: any): Promise<"approve
     home_address: c.home_address,
     birthday: c.birthday,
     last_synced_at: new Date().toISOString(),
-  });
+  }, identity);
   return created.contactId ? "approved" : "skipped";
 }
 

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createClient } from "@supabase/supabase-js";
 import { deleteGoogleContact, updateGoogleContact } from "../../../lib/googleContacts";
+import { loadAccountIdentity, scrubForeignAssignment, subjectOf } from "../../../lib/owner-block";
 import { getValidAccessToken } from "../../../lib/google";
 import { logSyncEvent, summarizeFieldsForAudit } from "../../../lib/syncAudit";
 import { markFieldsSynced } from "../../../lib/contactFieldPolicy";
@@ -92,8 +93,16 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
     created_at: _ca,
     google_resource_name: _grn,
     field_provenance: _prov,
-    ...updates
+    ...incoming
   } = body;
+  const { data: current } = await supabase
+    .from("tom_contacts")
+    .select("full_name, email, all_emails, is_self")
+    .eq("id", id)
+    .eq("user_id", userId)
+    .maybeSingle();
+  const identity = await loadAccountIdentity(supabase, userId);
+  const updates = scrubForeignAssignment(incoming, identity, subjectOf(current || {}));
 
   const { data: existingRow } = await selectContacts(supabase, "field_provenance", (query) =>
     query.eq("id", id).eq("user_id", userId).maybeSingle()
@@ -138,7 +147,10 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
         let syncError: string | null = null;
 
         try {
-          const result = await updateGoogleContact(accessToken, googleResourceName, googleUpdates);
+          const result = await updateGoogleContact(accessToken, googleResourceName, {
+            ...googleUpdates,
+            guard: { identity, subject: subjectOf(contact) },
+          });
           syncSuccess = result.success;
           if (!result.success) syncError = result.error || "unknown failure";
         } catch (e: any) {

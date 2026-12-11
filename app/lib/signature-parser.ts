@@ -11,6 +11,12 @@
  */
 
 import { googlePhoneType, type SignaturePhoneLabel } from "./phone-label";
+import {
+  foreignPhoneReason,
+  foreignSignatureTextBlocked,
+  type AccountIdentity,
+  type SubjectRef,
+} from "./owner-block";
 
 export const INTERNAL_EMAIL_DOMAIN = "thumbprint.com";
 
@@ -27,7 +33,7 @@ export interface ParsedPhone {
 }
 
 export interface PhoneConflict {
-  kind: "existing_number" | "internal_employee" | "on_other_contact" | "conflicting_values";
+  kind: "existing_number" | "internal_employee" | "on_other_contact" | "conflicting_values" | "owner_phone" | "company_switchboard";
   number: string;
   label: SignaturePhoneLabel;
   detail: string;
@@ -58,6 +64,8 @@ export interface SignatureParseInput {
   subject?: string | null;
   internalEmployees?: InternalEmployee[] | null;
   phonesOnOtherContacts?: OtherPhoneOwner[] | null;
+  /** Account owner and company switchboard. Their details are not this sender's. */
+  accountIdentity?: AccountIdentity | null;
 }
 
 export interface SignatureParseResult {
@@ -505,8 +513,32 @@ export function parseSenderSignature(input: SignatureParseInput): SignatureParse
   const profile = extractProfile(windowText);
   const conflicts: PhoneConflict[] = [];
   const accepted: ParsedPhone[] = [];
+  const senderSubject: SubjectRef = { name: names[0] || best.line, emails: [senderEmail] };
+  if (input.accountIdentity) {
+    // A title or company line that names the owner or a coworker came from
+    // their signature, not this sender's. Drop the whole block.
+    if (
+      foreignSignatureTextBlocked(input.accountIdentity, profile.job_title, senderSubject) ||
+      foreignSignatureTextBlocked(input.accountIdentity, profile.company, senderSubject)
+    ) {
+      profile.job_title = null;
+      profile.company = null;
+    }
+  }
 
   for (const phone of bestPhones) {
+    const owned = input.accountIdentity ? foreignPhoneReason(input.accountIdentity, phone.number, senderSubject) : null;
+    if (owned) {
+      conflicts.push({
+        kind: owned,
+        number: phone.number,
+        label: phone.label,
+        detail: owned === "owner_phone"
+          ? "Number belongs to the account owner"
+          : "Number is the company switchboard",
+      });
+      continue;
+    }
     const employee = internalOwner(phone, input.internalEmployees, senderEmail, names);
     if (employee) {
       conflicts.push({

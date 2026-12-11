@@ -6,6 +6,7 @@ import { isBlockedEmail } from "@/app/lib/contact-blocklist";
 import { emailAssignmentDecision, normalizeEmail } from "@/app/lib/contactFieldPolicy";
 import { findContactsByEmail } from "@/app/lib/contact-dedupe";
 import { applyGoogleToExisting, createFromGoogle, loadContactById, loadContactByResource } from "@/app/lib/googleContactSync";
+import { loadAccountIdentity } from "@/app/lib/owner-block";
 
 function fmtPhone(raw: string): string {
   if (!raw) return raw;
@@ -54,6 +55,7 @@ export async function GET(req: Request) {
 
   try {
     const accessToken = await getValidAccessToken(userId);
+    const identity = await loadAccountIdentity(supabase, userId);
 
     // Get stored sync token for this user
     const { data: userData } = await supabase
@@ -254,7 +256,8 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
           allEmails,
           allPhones,
           phonesArray,
-          googleUpdatedAt
+          googleUpdatedAt,
+          identity
         );
         contactId = applied.contactId || "";
         google_wins += applied.fromGoogle;
@@ -318,7 +321,8 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
                 allEmails,
                 allPhones,
                 phonesArray,
-                googleUpdatedAt
+                googleUpdatedAt,
+                identity
               );
               contactId = applied.contactId || "";
               google_wins += applied.fromGoogle;
@@ -350,7 +354,7 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
                 relationship_health: "warm",
                 manually_created: true,
                 tier_override: false,
-              });
+              }, identity);
 
             if (created.contactId) {
               contactId = created.contactId;

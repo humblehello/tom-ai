@@ -8,6 +8,7 @@ import { isBlockedEmail } from "@/app/lib/contact-blocklist";
 import { fillBlankFields } from "../../../lib/contactFieldPolicy";
 import { insertContact, selectContacts, updateContact } from "../../../lib/contactWrite";
 import { findContactsByEmail, insertDecision } from "../../../lib/contact-dedupe";
+import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import {
   collectPhoneOwners,
   extractBodiesFromPayload,
@@ -91,6 +92,7 @@ async function recordPhoneConflicts(
 async function processSignatures(userId: string, batchSize: number) {
   const accessToken = await getValidAccessToken(userId);
   const context = await loadSignatureContext(userId);
+  const identity = await loadAccountIdentity(supabase, userId);
 
   // Pick contacts with emails, not yet signature-scanned, prioritize by email count
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -138,6 +140,7 @@ async function processSignatures(userId: string, batchSize: number) {
           folder: "inbox",
           internalEmployees: context.employees,
           phonesOnOtherContacts: context.owners.filter((owner) => owner.contactId !== contact.id),
+          accountIdentity: identity,
         }));
         await new Promise(r => setTimeout(r, 50));
       }
@@ -162,6 +165,7 @@ async function processSignatures(userId: string, batchSize: number) {
         try {
           await updateGoogleContact(accessToken, contact.google_resource_name, {
             phones: googlePhones.map((phone) => ({ number: phone.number, googleType: phone.googleType })),
+            guard: { identity, subject: subjectOf(contact) },
           });
         } catch (e) {
           console.error(`Google phone append failed for ${contact.id}:`, e);
@@ -194,6 +198,7 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
   if (!listData.messages?.length) return { created: 0 };
 
   const context = await loadSignatureContext(userId);
+  const identity = await loadAccountIdentity(supabase, userId);
   let created = 0;
 
   for (const msg of listData.messages.slice(0, 50)) {
@@ -249,6 +254,7 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
         folder: "inbox",
         internalEmployees: context.employees,
         phonesOnOtherContacts: context.owners,
+        accountIdentity: identity,
       }), {});
 
       const scrapedRow = {
@@ -290,6 +296,7 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
             phones: sigData.googlePhones,
             company: newContact.company,
             job_title: newContact.job_title,
+            guard: { identity, subject: subjectOf(newContact) },
           });
           if (resourceName) {
             await supabase

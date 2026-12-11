@@ -1,4 +1,10 @@
 import { googlePhoneType } from "./phone-label";
+import { scrubForeignAssignment, type AccountIdentity, type SubjectRef } from "./owner-block";
+
+export interface GoogleOwnerGuard {
+  identity: AccountIdentity;
+  subject: SubjectRef;
+}
 
 const PEOPLE_API = "https://people.googleapis.com/v1";
 
@@ -74,9 +80,15 @@ export async function updateGoogleContact(
     job_title?: string | null;
     full_name?: string;
     email?: string | null;
+    /** Drop the account owner's phone, email, and signature before they reach Google. */
+    guard?: GoogleOwnerGuard | null;
   }
 ): Promise<UpdateResult> {
   try {
+    if (updates.guard) {
+      const scrubbed = scrubForeignAssignment(updates, updates.guard.identity, updates.guard.subject);
+      updates = { ...updates, ...scrubbed };
+    }
     const current = await getGoogleContact(accessToken, resourceName);
     if (!current || !current.etag) return { success: false, error: "could not fetch current Google contact (missing etag)" };
 
@@ -380,9 +392,14 @@ export async function createGoogleContact(
     address?: any;
     company?: string | null;
     job_title?: string | null;
+    guard?: GoogleOwnerGuard | null;
   }
 ): Promise<string | null> {
   try {
+    if (contact.guard) {
+      const scrubbed = scrubForeignAssignment(contact, contact.guard.identity, contact.guard.subject);
+      contact = { ...contact, ...scrubbed };
+    }
     const nameParts = contact.full_name.trim().split(/\s+/);
     const givenName = nameParts[0];
     const familyName = nameParts.slice(1).join(" ");

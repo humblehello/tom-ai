@@ -10,6 +10,7 @@ import {
   stampSource,
 } from "./contactFieldPolicy";
 import { findContactsWithEmail, insertContact, selectContacts, updateContact } from "./contactWrite";
+import { scrubForeignAssignment, subjectOf, type AccountIdentity } from "./owner-block";
 
 export type GoogleIncoming = {
   full_name?: string | null;
@@ -82,11 +83,33 @@ export async function applyGoogleToExisting(
   allEmails: string[],
   allPhones: string[],
   phonesArray: any[],
-  googleUpdatedAt: string | null
+  googleUpdatedAt: string | null,
+  identity?: AccountIdentity | null
 ): Promise<ApplyGoogleResult> {
+  const subject = subjectOf(existing);
+  const scrubbed = identity
+    ? scrubForeignAssignment(
+        { ...incoming, all_emails: allEmails, phones: phonesArray, all_phones: allPhones },
+        identity,
+        subject
+      )
+    : null;
+  const safeIncoming: GoogleIncoming = scrubbed
+    ? {
+        ...incoming,
+        email: scrubbed.email,
+        phone: scrubbed.phone,
+        company: scrubbed.company,
+        job_title: scrubbed.job_title,
+      }
+    : incoming;
+  const safeEmails = scrubbed?.all_emails || (identity ? [] : allEmails);
+  const safePhones = scrubbed?.phones || (identity ? [] : phonesArray);
+  const safeAllPhones = scrubbed?.all_phones || (identity ? [] : allPhones);
+
   const { patch, pushBack } = reconcileGoogleIdentity({
     existing,
-    incoming,
+    incoming: safeIncoming,
     googleUpdatedAt,
   });
 
@@ -112,15 +135,15 @@ export async function applyGoogleToExisting(
     const currentPhones = Array.isArray(existing.phones) ? existing.phones : [];
     const rest = currentPhones.filter((p: any) => p?.number !== existing.phone);
     patch.phones = [{ number: existing.phone, type: "cell", primary: true }, ...rest];
-  } else if (!phoneProtected && phonesArray.length > 0) {
-    patch.phones = phonesArray;
-    patch.all_phones = allPhones;
+  } else if (!phoneProtected && safePhones.length > 0) {
+    patch.phones = safePhones;
+    patch.all_phones = safeAllPhones;
   }
 
   const { safe, collision: listCollision } = await safeEmailList(
     supabase,
     userId,
-    allEmails,
+    safeEmails,
     existing.id,
     incoming.full_name,
     resourceName
@@ -150,7 +173,10 @@ export async function applyGoogleToExisting(
 
   const googleUpdates = pushBackToGoogleUpdates(pushBack);
   if (Object.keys(googleUpdates).length > 0) {
-    const result = await updateGoogleContact(accessToken, resourceName, googleUpdates);
+    const result = await updateGoogleContact(accessToken, resourceName, {
+      ...googleUpdates,
+      ...(identity ? { guard: { identity, subject } } : {}),
+    });
     if (result.success) {
       const base = patch.field_provenance || provenance;
       await updateContact(supabase, existing.id, userId, {
@@ -166,21 +192,25 @@ export async function createFromGoogle(
   supabase: any,
   userId: string,
   resourceName: string,
-  row: Record<string, any>
+  row: Record<string, any>,
+  account?: AccountIdentity | null
 ): Promise<ApplyGoogleResult> {
+  const safeRow = account
+    ? { ...row, ...scrubForeignAssignment(row, account, subjectOf(row)) }
+    : row;
   const identity = {
-    full_name: row.full_name,
-    email: row.email,
-    phone: row.phone,
-    company: row.company,
-    job_title: row.job_title,
-    home_address: row.home_address,
-    birthday: row.birthday,
+    full_name: safeRow.full_name,
+    email: safeRow.email,
+    phone: safeRow.phone,
+    company: safeRow.company,
+    job_title: safeRow.job_title,
+    home_address: safeRow.home_address,
+    birthday: safeRow.birthday,
   };
   const provenance = stampSource({}, identity, "google");
   const { data, error } = await insertContact(
     supabase,
-    { ...row, user_id: userId, google_resource_name: resourceName, field_provenance: provenance },
+    { ...safeRow, user_id: userId, google_resource_name: resourceName, field_provenance: provenance },
     { returning: true }
   );
   if (error || !data) return { contactId: null, fromGoogle: 0, kept: 0, collision: false, created: false };

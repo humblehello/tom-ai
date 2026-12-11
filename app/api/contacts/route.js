@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 import { createGoogleContact } from '../../lib/googleContacts';
+import { loadAccountIdentity, scrubForeignAssignment, subjectOf } from '../../lib/owner-block';
 import { getValidAccessToken } from '../../lib/google';
 import { emailTakenBySomeoneElse, insertContact } from '../../lib/contactWrite';
 import { stampHumanEdits } from '../../lib/contactFieldPolicy';
@@ -133,13 +134,16 @@ export async function POST(req) {
     }
   }
 
+  const identity = await loadAccountIdentity(supabase, userId);
+  const safeFields = scrubForeignAssignment(fields, identity, { name: fields.full_name, emails: [fields.email] });
+
   const humanFields = ['full_name', 'email', 'phone', 'company', 'job_title', 'home_address', 'birthday', 'notes', 'key_context'];
-  fields.field_provenance = stampHumanEdits({}, fields, humanFields);
+  safeFields.field_provenance = stampHumanEdits({}, safeFields, humanFields);
 
   // Step 1: Insert into Supabase first
   const { data: contact, error } = await insertContact(
     supabase,
-    { ...fields, user_id: userId },
+    { ...safeFields, user_id: userId },
     { returning: true }
   );
 
@@ -158,6 +162,7 @@ export async function POST(req) {
       address: contact.home_address,
       company: contact.company,
       job_title: contact.job_title,
+      guard: { identity, subject: subjectOf(contact) },
     });
 
     // Step 3: Save the Google resource name back so future syncs work

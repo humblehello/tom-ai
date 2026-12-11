@@ -766,7 +766,9 @@ export const googleBackfill = inngest.createFunction(
       const chunk = contacts.slice(i, i + CHUNK);
       await step.run(`push-chunk-${i}`, async () => {
         const { createGoogleContact } = await import("./googleContacts");
+        const { loadAccountIdentity, subjectOf } = await import("./owner-block");
         const accessToken = await getValidAccessToken(userId);
+        const identity = await loadAccountIdentity(supabase, userId);
 
         for (const contact of chunk) {
           if (!contact.full_name?.trim()) continue;
@@ -778,6 +780,7 @@ export const googleBackfill = inngest.createFunction(
               address: contact.home_address,
               company: contact.company,
               job_title: contact.job_title,
+              guard: { identity, subject: subjectOf(contact) },
             });
             if (resourceName) {
               await supabase

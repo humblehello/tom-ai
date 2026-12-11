@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createClient } from "@supabase/supabase-js";
 import { updateGoogleContact } from "../../../lib/googleContacts";
+import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import { getValidAccessToken } from "../../../lib/google";
 
 export const maxDuration = 60;
@@ -28,6 +29,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const accessToken = await getValidAccessToken(userId);
+    const identity = await loadAccountIdentity(supabase, userId);
 
     // Get contacts with a real Google resource name
     const { data: contacts } = await supabase
@@ -63,6 +65,7 @@ export async function POST(req: NextRequest) {
           key_context: contact.key_context,
           address: contact.home_address,
           work_address: contact.work_address,
+          guard: { identity, subject: subjectOf(contact) },
         });
 
         synced++;
