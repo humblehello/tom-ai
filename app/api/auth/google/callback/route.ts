@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { findContactsByEmail } from "../../../../lib/contact-dedupe";
 
 export async function GET(req: NextRequest) {
   const supabase = createClient(
@@ -120,30 +121,27 @@ export async function GET(req: NextRequest) {
 
     // ── Upsert self-contact row ──
     try {
-      // First check if a contact already exists with the user's email
-      const { data: existingByEmail } = await supabase
-        .from("tom_contacts")
-        .select("id")
-        .eq("user_id", user.id)
-        .eq("email", googleUser.email)
-        .maybeSingle();
-
-      if (existingByEmail) {
-        // Just flag the existing contact as self
+      // maybeSingle() hides an email that is already on two rows and then
+      // inserts another. Look the address up, including all_emails, and
+      // only create a self row when nobody has it.
+      const byEmail = await findContactsByEmail(supabase, user.id, googleUser.email, "id");
+      if (byEmail.status === "one") {
         await supabase
           .from("tom_contacts")
           .update({ is_self: true })
-          .eq("id", existingByEmail.id);
-      } else {
-        // Check if already have a self contact
-        const { data: existingSelf } = await supabase
+          .eq("id", byEmail.contact.id);
+      } else if (byEmail.status === "none") {
+        const selfLookup = await supabase
           .from("tom_contacts")
           .select("id")
           .eq("user_id", user.id)
           .eq("is_self", true)
-          .maybeSingle();
+          .limit(2);
+        const existingSelf = !selfLookup.error && (selfLookup.data || []).length === 1
+          ? selfLookup.data[0]
+          : null;
 
-        if (!existingSelf) {
+        if (!existingSelf && !selfLookup.error && (selfLookup.data || []).length === 0) {
           // No match by email, no existing self — create one
           const selfAddress = (city || state) ? {
             streetAddress: addr?.streetAddress || null,
