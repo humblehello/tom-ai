@@ -111,6 +111,7 @@ const [giftBudgetCents, setGiftBudgetCents] = useState(5000);     // $50 default
   const [suppressNoEmail, setSuppressNoEmail] = useState(true);
   const [verificationSendsPaused, setVerificationSendsPaused] = useState(false);
   const [networkOptIn, setNetworkOptIn] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [cardPurchaseThreshold, setCardPurchaseThreshold] = useState(500);
   const [giftPurchaseThreshold, setGiftPurchaseThreshold] = useState(10000);
   const [purchaseCardAutoSend, setPurchaseCardAutoSend] = useState(false);
@@ -820,8 +821,32 @@ const [giftBudgetCents, setGiftBudgetCents] = useState(5000);     // $50 default
               <div style={{ fontSize: 11, color: C.text4, lineHeight: 1.6, padding: "10px 14px", background: C.bg3, borderRadius: 8, border: `1px solid ${C.border}` }}>
                 When contacts receive a verification email from Humble Hello, they can choose to join the network. Your data is never sold or shared without your explicit consent.
               </div>
-              <button onClick={() => alert("Export coming soon")} style={{ padding: "10px 18px", borderRadius: 8, border: `1px solid ${C.border2}`, background: C.bg2, color: C.text2, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: font, alignSelf: "flex-start" as const }}>
-                Export my data
+              <button
+                onClick={async () => {
+                  if (exporting) return;
+                  setExporting(true);
+                  try {
+                    const res = await fetch("/api/contacts/export");
+                    if (res.status === 401) { router.push("/connect"); return; }
+                    if (!res.ok) { alert("Couldn't export contacts. Try again."); return; }
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement("a");
+                    const match = (res.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/);
+                    link.href = url;
+                    link.download = match?.[1] || "humble-hello-contacts.csv";
+                    link.click();
+                    URL.revokeObjectURL(url);
+                  } catch {
+                    alert("Network error. Try again.");
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+                disabled={exporting}
+                style={{ padding: "10px 18px", borderRadius: 8, border: `1px solid ${C.border2}`, background: C.bg2, color: C.text2, fontSize: 13, fontWeight: 600, cursor: exporting ? "default" : "pointer", fontFamily: font, alignSelf: "flex-start" as const }}
+              >
+                {exporting ? "Exporting..." : "Export my data"}
               </button>
             </Card>
 
