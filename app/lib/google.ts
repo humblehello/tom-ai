@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { googleTokenUpdate } from "./session";
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
@@ -45,17 +46,15 @@ export async function getValidAccessToken(userId: string): Promise<string> {
   }
 
   const tokens = await res.json();
+  if (!tokens.access_token) {
+    throw new Error("Failed to refresh token - user must re-authenticate");
+  }
 
-  // Save new access token to Supabase
+  // Save the new access token. If Google rotated the refresh token, keep
+  // the new one. Omitting it leaves the stored refresh token in place.
   await supabase
     .from("tom_users")
-    .update({
-      access_token: tokens.access_token,
-      access_token_expires_at: new Date(
-        Date.now() + tokens.expires_in * 1000
-      ).toISOString(),
-      updated_at: new Date().toISOString(),
-    })
+    .update(googleTokenUpdate(tokens))
     .eq("id", userId);
 
   console.log("✅ Token refreshed successfully for user", userId);
