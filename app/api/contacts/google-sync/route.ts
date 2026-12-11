@@ -4,7 +4,7 @@ import { NextResponse } from "next/server";
 import { getValidAccessToken } from "@/app/lib/google";
 import { isBlockedEmail } from "@/app/lib/contact-blocklist";
 import { emailAssignmentDecision, normalizeEmail } from "@/app/lib/contactFieldPolicy";
-import { findContactsWithEmail } from "@/app/lib/contactWrite";
+import { findContactsByEmail } from "@/app/lib/contact-dedupe";
 import { applyGoogleToExisting, createFromGoogle, loadContactById, loadContactByResource } from "@/app/lib/googleContactSync";
 
 function fmtPhone(raw: string): string {
@@ -270,7 +270,26 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
             if (guard !== "allow") continue;
           }
 
-          const owners = googleEmail ? await findContactsWithEmail(supabase, userId, googleEmail) : [];
+          // A failed lookup must not insert another copy. maybeSingle() used to
+          // return no row when this email was already on more than one contact.
+          let owners: { id: string; full_name?: string | null; google_resource_name?: string | null }[] = [];
+          if (googleEmail) {
+            const emailMatch = await findContactsByEmail(
+              supabase,
+              userId,
+              googleEmail,
+              "id, full_name, email, google_resource_name"
+            );
+            if (emailMatch.status === "error") {
+              console.warn(`Skipping Google insert; could not check whether ${googleEmail} is already stored`);
+              continue;
+            }
+            owners = emailMatch.status === "one"
+              ? [emailMatch.contact]
+              : emailMatch.status === "many"
+                ? emailMatch.contacts
+                : [];
+          }
           const emailDecision = emailAssignmentDecision({
             incomingEmail: googleEmail,
             incomingName: fixedName,
@@ -279,8 +298,8 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
           });
 
           if (emailDecision === "reject") {
-            // This address already belongs to a different person. Do not attach it
-            // here and do not create a second contact with the same email.
+            // This address already belongs to a different person, or to more
+            // than one row. Do not attach it here and do not create another.
             email_collisions++;
             console.warn(`Skipped Google contact ${fixedName}: email already belongs to someone else`);
             continue;

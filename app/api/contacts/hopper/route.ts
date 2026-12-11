@@ -4,9 +4,10 @@ import { checkFeature } from "@/app/lib/requireFeature";
 import { createClient } from "@supabase/supabase-js";
 import { createGoogleContact } from "../../../lib/googleContacts";
 import { emailAssignmentDecision, fillBlankFields } from "../../../lib/contactFieldPolicy";
-import { findContactsWithEmail, insertContact, selectContacts, updateContact } from "../../../lib/contactWrite";
+import { insertContact, selectContacts, updateContact } from "../../../lib/contactWrite";
 import { getValidAccessToken } from "../../../lib/google";
 import { inngest } from "../../../lib/inngest";
+import { findContactsByEmail, findContactsByName } from "../../../lib/contact-dedupe";
 
 export const maxDuration = 60;
 
@@ -169,21 +170,22 @@ async function saveContact(contact: any, userId: string, accessToken: string | n
   if (!contact.full_name?.trim()) return "skipped";
 
   try {
-// Check for existing contact — merge if found
-    let existingId: string | null = null;
+    // Check for existing contact — merge if found.
+    // An ambiguous or failed lookup must not insert another copy.
     if (contact.email) {
-      const owners = await findContactsWithEmail(supabase, userId, contact.email.trim());
-      const decision = emailAssignmentDecision({
-        incomingEmail: contact.email,
-        incomingName: contact.full_name,
-        owners,
-      });
-      if (decision === "reject") return "skipped";
-      if (decision === "same_person" && owners[0]) {
+      const found = await findContactsByEmail(supabase, userId, contact.email.trim());
+      if (found.status === "many" || found.status === "error") return "skipped";
+      if (found.status === "one") {
+        const decision = emailAssignmentDecision({
+          incomingEmail: contact.email,
+          incomingName: contact.full_name,
+          owners: [found.contact],
+        });
+        if (decision === "reject") return "skipped";
         const { data: existing } = await selectContacts(
           supabase,
           "id, phone, company, job_title, birthday, home_address, full_name",
-          (query) => query.eq("user_id", userId).eq("id", owners[0].id).maybeSingle()
+          (query) => query.eq("user_id", userId).eq("id", found.contact.id).maybeSingle()
         );
         if (!existing) return "skipped";
         const patch = fillBlankFields(
@@ -200,16 +202,10 @@ async function saveContact(contact: any, userId: string, accessToken: string | n
       }
     }
 
-    // Deduplicate by name if no email
+    // Deduplicate by name if no email. Two existing rows means "already stored", not "insert a third".
     if (!contact.email) {
-      const { data: existing } = await supabase
-        .from("tom_contacts")
-        .select("id")
-        .eq("user_id", userId)
-        .ilike("full_name", contact.full_name.trim())
-        .maybeSingle();
-
-      if (existing) return "skipped";
+      const found = await findContactsByName(supabase, userId, contact.full_name.trim());
+      if (found.status !== "none") return "skipped";
     }
 
     // Insert to Supabase

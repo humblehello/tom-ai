@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createClient } from "@supabase/supabase-js";
-import { fillBlankFields } from "../../../lib/contactFieldPolicy";
+import { emailAssignmentDecision, fillBlankFields } from "../../../lib/contactFieldPolicy";
 import { emailTakenBySomeoneElse, insertContact, selectContacts, updateContact, withHumanStamp } from "../../../lib/contactWrite";
+import { findContactsByEmail, findContactsByName } from "../../../lib/contact-dedupe";
 export const maxDuration = 60;
 
 const supabase = createClient(
@@ -191,32 +192,46 @@ Respond ONLY with JSON:
     for (const contact of contacts) {
       if (!contact.email && !contact.full_name) { skipped++; continue; }
 
-      let existing = null;
+      let existing: any = null;
       let matchedBy: "email" | "name" | null = null;
 
       if (contact.email) {
-        const { data } = await selectContacts(
+        const found = await findContactsByEmail(
           supabase,
-          "id, import_attributes, email, phone, company, job_title, notes, home_address, full_name",
-          (query) => query.eq("user_id", userId).ilike("email", contact.email).limit(2)
+          userId,
+          contact.email,
+          "id, full_name, email, google_resource_name"
         );
-        if ((data || []).length === 1) {
-          existing = data[0];
+        if (found.status === "many" || found.status === "error") { skipped++; continue; }
+        if (found.status === "one") {
+          const decision = emailAssignmentDecision({
+            incomingEmail: contact.email,
+            incomingName: contact.full_name,
+            owners: [found.contact],
+          });
+          if (decision === "reject") { skipped++; continue; }
+          const { data, error } = await selectContacts(
+            supabase,
+            "id, import_attributes, email, phone, company, job_title, notes, home_address, full_name",
+            (query) => query.eq("user_id", userId).eq("id", found.contact.id).maybeSingle()
+          );
+          if (error || !data) { skipped++; continue; }
+          existing = data;
           matchedBy = "email";
-        } else if ((data || []).length > 1) {
-          skipped++;
-          continue;
         }
       }
 
       if (!existing && contact.full_name) {
-        const { data } = await selectContacts(
-          supabase,
-          "id, import_attributes, email, phone, company, job_title, notes, home_address, full_name",
-          (query) => query.eq("user_id", userId).ilike("full_name", contact.full_name).limit(2)
-        );
-        if ((data || []).length === 1) {
-          existing = data[0];
+        const found = await findContactsByName(supabase, userId, contact.full_name);
+        if (found.status === "many" || found.status === "error") { skipped++; continue; }
+        if (found.status === "one") {
+          const { data, error } = await selectContacts(
+            supabase,
+            "id, import_attributes, email, phone, company, job_title, notes, home_address, full_name",
+            (query) => query.eq("user_id", userId).eq("id", found.contact.id).maybeSingle()
+          );
+          if (error || !data) { skipped++; continue; }
+          existing = data;
           matchedBy = "name";
         }
       }
