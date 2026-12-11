@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
+import { findContactsByEmail } from '../../../lib/contact-dedupe';
 
 export async function POST(req) {
   try {
@@ -104,12 +105,26 @@ let accessToken = user.access_token;
         };
       });
 
-    // Upsert into Supabase
-    const { error: upsertError } = await supabase
+    // Legacy full-sync path. Do not update rows that already exist — that
+    // overwrite put Google's copy over edits. A new Google id must not insert
+    // a second row for an email that already belongs to someone.
+    const safeRows = [];
+    for (const row of rows) {
+      if (!row.email) {
+        safeRows.push(row);
+        continue;
+      }
+      const found = await findContactsByEmail(supabase, userId, row.email);
+      if (found.status === 'none') safeRows.push(row);
+    }
+
+    const { error: upsertError } = safeRows.length === 0
+      ? { error: null }
+      : await supabase
       .from('tom_contacts')
-      .upsert(rows, {
+      .upsert(safeRows, {
         onConflict: 'user_id,google_contact_id',
-        ignoreDuplicates: false
+        ignoreDuplicates: true
       });
 
     if (upsertError) throw upsertError;
