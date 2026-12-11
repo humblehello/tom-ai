@@ -4,8 +4,12 @@ import { createClient } from "@supabase/supabase-js";
 import { getValidAccessToken } from "../../../lib/google";
 import { createGoogleContact, updateGoogleContact } from "../../../lib/googleContacts";
 import { contactImportGuard } from "../../../lib/contactGuard";
-import { isBlockedEmail } from "@/app/lib/contact-blocklist";
+import { fillBlankFields } from "../../../lib/contactFieldPolicy";
+import { insertContact, selectContacts, updateContact } from "../../../lib/contactWrite";
 import { findContactsByEmail, insertDecision } from "../../../lib/contact-dedupe";
+import { isAutoReplyTemplate } from "../../../lib/auto-reply-templates";
+import { junkInboundReason, screenInboundSender, type SentMessage } from "../../../lib/inbound-screen";
+import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import {
   collectPhoneOwners,
   extractBodiesFromPayload,
@@ -89,17 +93,21 @@ async function recordPhoneConflicts(
 async function processSignatures(userId: string, batchSize: number) {
   const accessToken = await getValidAccessToken(userId);
   const context = await loadSignatureContext(userId);
+  const identity = await loadAccountIdentity(supabase, userId);
 
   // Pick contacts with emails, not yet signature-scanned, prioritize by email count
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const { data: contacts } = await supabase
-    .from("tom_contacts")
-    .select("id, full_name, email, phone, phones, job_title, company, linkedin_url, twitter_url, google_resource_name")
-    .eq("user_id", userId)
-    .not("email", "is", null)
-    .or(`signature_scanned_at.is.null,signature_scanned_at.lt.${sevenDaysAgo}`)
-    .order("email_count", { ascending: false })
-    .limit(batchSize);
+  const { data: contacts } = await selectContacts(
+    supabase,
+    "id, full_name, email, phone, phones, job_title, company, linkedin_url, twitter_url, google_resource_name",
+    (query) =>
+      query
+        .eq("user_id", userId)
+        .not("email", "is", null)
+        .or(`signature_scanned_at.is.null,signature_scanned_at.lt.${sevenDaysAgo}`)
+        .order("email_count", { ascending: false })
+        .limit(batchSize)
+  );
 
   let updated = 0;
   for (const contact of contacts || []) {
@@ -133,22 +141,32 @@ async function processSignatures(userId: string, batchSize: number) {
           folder: "inbox",
           internalEmployees: context.employees,
           phonesOnOtherContacts: context.owners.filter((owner) => owner.contactId !== contact.id),
+          accountIdentity: identity,
         }));
         await new Promise(r => setTimeout(r, 50));
       }
 
       const merged = mergeSignatureParses(parses);
       const decision = signatureFieldUpdates(merged, contact);
-      const updatePayload: any = { signature_scanned_at: new Date().toISOString(), ...decision.updates };
+      const filled = fillBlankFields(
+        contact,
+        decision.updates,
+        ["phone", "phones", "all_phones", "linkedin_url", "twitter_url", "job_title", "company"],
+        "scrape"
+      );
+      const updatePayload: any = { signature_scanned_at: new Date().toISOString(), ...filled };
 
-      await supabase.from("tom_contacts").update(updatePayload).eq("id", contact.id).eq("user_id", userId);
-      if (Object.keys(decision.updates).length > 0) updated++;
+      await updateContact(supabase, contact.id, userId, updatePayload);
+      if (Object.keys(filled).some((key) => key !== "field_provenance")) updated++;
       await recordPhoneConflicts(userId, contact, decision.conflicts);
 
-      if (decision.googlePhones.length && contact.google_resource_name) {
+      // Only write a number to Google when the fill-blank rules kept it.
+      const googlePhones = (filled.phone || filled.phones) ? decision.googlePhones : [];
+      if (googlePhones.length && contact.google_resource_name) {
         try {
           await updateGoogleContact(accessToken, contact.google_resource_name, {
-            phones: decision.googlePhones.map((phone) => ({ number: phone.number, googleType: phone.googleType })),
+            phones: googlePhones.map((phone) => ({ number: phone.number, googleType: phone.googleType })),
+            guard: { identity, subject: subjectOf(contact) },
           });
         } catch (e) {
           console.error(`Google phone append failed for ${contact.id}:`, e);
@@ -163,6 +181,54 @@ async function processSignatures(userId: string, batchSize: number) {
 
   return { scanned: contacts?.length || 0, updated };
 }
+const JUNK_DOMAIN_PREFIXES = ["mail.","email.","send.","msg.","ifly.","em.","t.","notify.","notification.","engagement.","welcome.","e-exclusive.","card.","business.","reply."];
+const JUNK_SENDING_DOMAINS = ["substack.com","mailchimp.com","sendgrid.net","constantcontact.com","amazonses.com","shadow.outlook.com","mindbodyonline.com","pacers-mail.com","fyxer.com"];
+
+async function stageInboundPending(userId: string, email: string, fullName: string, subject: string, reason: string) {
+  const { error } = await supabase.from("inbound_pending_contacts").upsert({
+    user_id: userId,
+    email,
+    full_name: fullName,
+    subject: subject || null,
+    reason,
+    source: "inbox_scan",
+    updated_at: new Date().toISOString(),
+  }, { onConflict: "user_id,email" });
+  if (error) {
+    console.error(`Inbound sender ${email} was not saved (${reason}). Contact was not created.`, error.message);
+  }
+}
+
+async function sentMessagesTo(accessToken: string, email: string): Promise<SentMessage[]> {
+  const query = `in:sent to:${email} newer_than:2y`;
+  const listRes = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5&q=${encodeURIComponent(query)}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  const listData = await listRes.json();
+  const out: SentMessage[] = [];
+  for (const msg of (listData.messages || []).slice(0, 3)) {
+    const metaRes = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=Date`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    const meta = await metaRes.json();
+    const date = (meta.payload?.headers || []).find((h: any) => h.name === "Date")?.value || null;
+    let body = meta.snippet || "";
+    if (body && !isAutoReplyTemplate(body)) {
+      const fullRes = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      const full = await fullRes.json();
+      const bodies = extractBodiesFromPayload(full.payload);
+      body = (bodies.text || bodies.html || body).slice(0, 4000);
+    }
+    out.push({ body, date });
+  }
+  return out;
+}
+
 async function createContactsFromInbox(userId: string, accessToken: string) {
   const { data: userData } = await supabase
     .from("tom_users")
@@ -171,55 +237,79 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
     .single();
   const ownEmail = userData?.email?.toLowerCase() || "";
 
-  // Get last 50 emails received in last 30 days
+  // Recent inbox mail. Machine senders are filtered in code, not only by the query,
+  // so a human-looking cold pitch still has to pass the two-way check.
   const thirtyDaysAgo = Math.floor((Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000);
   const listRes = await fetch(
-    `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=50&q=after:${thirtyDaysAgo} -from:me -from:noreply -from:no-reply -from:notifications -from:newsletter`,
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=40&q=after:${thirtyDaysAgo} -from:me`,
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   const listData = await listRes.json();
-  if (!listData.messages?.length) return { created: 0 };
+  if (!listData.messages?.length) return { created: 0, pending: 0, skipped: 0 };
 
   const context = await loadSignatureContext(userId);
+  const identity = await loadAccountIdentity(supabase, userId);
   let created = 0;
+  let pending = 0;
+  let skipped = 0;
+  let sentChecks = 0;
+  const seen = new Set<string>();
 
-  for (const msg of listData.messages.slice(0, 50)) {
+  for (const msg of listData.messages.slice(0, 40)) {
     try {
       const msgRes = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject`,
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Unsubscribe-Post&metadataHeaders=Precedence`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       );
       const msgData = await msgRes.json();
       const headers = msgData.payload?.headers || [];
-      const fromHeader = headers.find((h: any) => h.name === "From")?.value || "";
-
-      // Parse "Name <email>" or just "email"
+      const fromHeader = headerValue(headers, "From");
       const emailMatch = fromHeader.match(/<(.+?)>/) || fromHeader.match(/([^\s]+@[^\s]+)/);
       if (!emailMatch) continue;
       const email = emailMatch[1].toLowerCase().trim();
-       if (!email || email.includes(ownEmail)) continue;
-      // Local-part blocklist moved to app/lib/contact-blocklist.ts (substring match)
-      if (isBlockedEmail(email)) continue;
+      if (!email || email === ownEmail || email.includes(ownEmail) || seen.has(email)) continue;
+      seen.add(email);
 
-      // Domain-level blocklists kept inline (these are sending-infrastructure domains, not local-part keywords)
-      const JUNK_DOMAIN_PREFIXES = ["mail.","email.","send.","msg.","ifly.","em.","t.","notify.","notification.","engagement.","welcome.","e-exclusive.","card.","business.","reply."];
-      const JUNK_SENDING_DOMAINS = ["substack.com","mailchimp.com","sendgrid.net","constantcontact.com","amazonses.com","shadow.outlook.com","mindbodyonline.com","pacers-mail.com","fyxer.com"];
       const domain = email.split("@")[1] || "";
-      if (JUNK_SENDING_DOMAINS.some(j => domain === j)) continue;
-      if (JUNK_DOMAIN_PREFIXES.some(j => domain.startsWith(j))) continue;
+      if (JUNK_SENDING_DOMAINS.some(j => domain === j) || JUNK_DOMAIN_PREFIXES.some(j => domain.startsWith(j))) {
+        skipped++;
+        continue;
+      }
+      if (junkInboundReason(email, headers)) {
+        skipped++;
+        continue;
+      }
 
       const nameMatch = fromHeader.match(/^"?([^"<]+)"?\s*</);
       const fullName = nameMatch ? nameMatch[1].trim() : email.split("@")[0];
+      const subject = headerValue(headers, "Subject");
+      const inboundDate = headerValue(headers, "Date");
 
-      // A failed maybeSingle (email already on more than one row) must not create another.
+      // One email, one person. A failed or ambiguous lookup must not create another.
       const existing = await findContactsByEmail(supabase, userId, email);
       if (insertDecision(existing) === "skip") continue;
 
-      // Run blocklist + deleted guard
       const guard = await contactImportGuard(userId, email, fullName, "inbox_scan", { from: fromHeader });
       if (guard !== "allow") continue;
 
-      // Get email body to extract signature
+      // Cap Gmail sent lookups so this job stays inside its time limit.
+      // Unchecked senders are staged, not saved.
+      let sentMessages: SentMessage[] = [];
+      if (sentChecks >= 12) {
+        await stageInboundPending(userId, email, fullName, subject, "sent_mail_unverified");
+        pending++;
+        continue;
+      }
+      sentChecks++;
+      sentMessages = await sentMessagesTo(accessToken, email);
+
+      const decision = screenInboundSender({ email, headers, sentMessages, inboundDate });
+      if (decision.action !== "create") {
+        await stageInboundPending(userId, email, fullName, subject, decision.reason);
+        pending++;
+        continue;
+      }
+
       const fullMsgRes = await fetch(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -236,39 +326,47 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
         folder: "inbox",
         internalEmployees: context.employees,
         phonesOnOtherContacts: context.owners,
+        accountIdentity: identity,
       }), {});
 
-      // Create the contact
-      const { data: newContact } = await supabase
-        .from("tom_contacts")
-        .insert({
+      const scrapedRow = {
+        full_name: fullName,
+        email: email,
+        phone: sigData.updates.phone || null,
+        phones: sigData.updates.phones || null,
+        all_phones: sigData.updates.all_phones || null,
+        job_title: sigData.updates.job_title || null,
+        company: sigData.updates.company || null,
+        linkedin_url: sigData.updates.linkedin_url || null,
+      };
+      const { data: newContact } = await insertContact(
+        supabase,
+        {
           user_id: userId,
-          full_name: fullName,
-          email: email,
-          phone: sigData.updates.phone || null,
-          phones: sigData.updates.phones || null,
-          all_phones: sigData.updates.all_phones || null,
-          job_title: sigData.updates.job_title || null,
-          company: sigData.updates.company || null,
-          linkedin_url: sigData.updates.linkedin_url || null,
+          ...scrapedRow,
           signature_scanned_at: new Date().toISOString(),
           last_synced_at: new Date().toISOString(),
-        })
-        .select()
-        .single();
+          field_provenance: fillBlankFields(
+            null,
+            scrapedRow,
+            ["full_name", "email", "phone", "job_title", "company", "linkedin_url"],
+            "scrape"
+          ).field_provenance,
+        },
+        { returning: true }
+      );
 
       if (newContact) {
         await recordPhoneConflicts(userId, newContact, sigData.conflicts);
-        // Also create in Google Contacts
         try {
-          const gToken = accessToken;
-          const resourceName = await createGoogleContact(gToken, {
+          const resourceName = await createGoogleContact(accessToken, {
             full_name: newContact.full_name,
             email: newContact.email,
             phone: newContact.phone,
             phones: sigData.googlePhones,
             company: newContact.company,
             job_title: newContact.job_title,
+            guard: { identity, subject: subjectOf(newContact) },
           });
           if (resourceName) {
             await supabase
@@ -277,16 +375,15 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
               .eq("id", newContact.id);
           }
         } catch {}
+        await supabase.from("inbound_pending_contacts").delete().eq("user_id", userId).eq("email", email);
         created++;
       }
-
-      await new Promise(r => setTimeout(r, 200));
     } catch (e) {
       console.error("Inbox scan error:", e);
     }
   }
 
-  return { created };
+  return { created, pending, skipped };
 }
 // ── Process Google Calendar for shared events ─────────────────────────────────
 async function processCalendar(userId: string, batchSize: number) {

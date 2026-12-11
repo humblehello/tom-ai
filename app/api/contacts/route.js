@@ -2,7 +2,10 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 import { createGoogleContact } from '../../lib/googleContacts';
+import { loadAccountIdentity, scrubForeignAssignment, subjectOf } from '../../lib/owner-block';
 import { getValidAccessToken } from '../../lib/google';
+import { emailTakenBySomeoneElse, insertContact } from '../../lib/contactWrite';
+import { stampHumanEdits } from '../../lib/contactFieldPolicy';
 
 async function getUserId() {
   const cookieStore = await cookies();
@@ -122,14 +125,27 @@ export async function POST(req) {
   const body = await req.json();
 
   // Strip any client-supplied identity fields — always use session userId
-  const { id: _id, user_id: _uid, created_at: _ca, google_resource_name: _grn, ...fields } = body;
+  const { id: _id, user_id: _uid, created_at: _ca, google_resource_name: _grn, field_provenance: _prov, ...fields } = body;
+
+  if (fields.email) {
+    const decision = await emailTakenBySomeoneElse(supabase, userId, fields.email, null, fields.full_name);
+    if (decision !== 'allow') {
+      return NextResponse.json({ error: 'That email already belongs to another person.' }, { status: 409 });
+    }
+  }
+
+  const identity = await loadAccountIdentity(supabase, userId);
+  const safeFields = scrubForeignAssignment(fields, identity, { name: fields.full_name, emails: [fields.email] });
+
+  const humanFields = ['full_name', 'email', 'phone', 'company', 'job_title', 'home_address', 'birthday', 'notes', 'key_context'];
+  safeFields.field_provenance = stampHumanEdits({}, safeFields, humanFields);
 
   // Step 1: Insert into Supabase first
-  const { data: contact, error } = await supabase
-    .from('tom_contacts')
-    .insert({ ...fields, user_id: userId })
-    .select()
-    .single();
+  const { data: contact, error } = await insertContact(
+    supabase,
+    { ...safeFields, user_id: userId },
+    { returning: true }
+  );
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
@@ -146,6 +162,7 @@ export async function POST(req) {
       address: contact.home_address,
       company: contact.company,
       job_title: contact.job_title,
+      guard: { identity, subject: subjectOf(contact) },
     });
 
     // Step 3: Save the Google resource name back so future syncs work

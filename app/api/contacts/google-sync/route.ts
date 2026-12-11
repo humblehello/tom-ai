@@ -2,9 +2,13 @@ import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { getValidAccessToken } from "@/app/lib/google";
-import { updateGoogleContact } from "@/app/lib/googleContacts";
 import { isBlockedEmail } from "@/app/lib/contact-blocklist";
+import { emailAssignmentDecision, normalizeEmail } from "@/app/lib/contactFieldPolicy";
 import { findContactsByEmail } from "@/app/lib/contact-dedupe";
+import { planCursorWrite, planSyncRequest } from "@/app/lib/google-sync-cursor";
+import { inngest } from "@/app/lib/inngest";
+import { applyGoogleToExisting, createFromGoogle, loadContactById, loadContactByResource } from "@/app/lib/googleContactSync";
+import { loadAccountIdentity } from "@/app/lib/owner-block";
 
 function fmtPhone(raw: string): string {
   if (!raw) return raw;
@@ -26,6 +30,23 @@ async function getUserId(): Promise<string | null> {
   return cookieStore.get("tom_session")?.value || null;
 }
 
+async function saveSyncCursor(userId: string, write: { syncToken?: string | null; pageToken: string | null; mode: string | null }) {
+  if (write.syncToken !== undefined) {
+    await supabase
+      .from("tom_users")
+      .update({ google_sync_token: write.syncToken })
+      .eq("id", userId);
+  }
+  const extra: Record<string, string | null> = {
+    google_sync_page_token: write.pageToken,
+    google_sync_mode: write.mode,
+  };
+  const { error } = await supabase.from("tom_users").update(extra).eq("id", userId);
+  if (error) {
+    console.warn("Google sync cursor was not stored. Run the sync-cursor migration.", error.message);
+  }
+}
+
 function fixReversedName(displayName: string, givenName: string, familyName: string): string {
   if (givenName && familyName) return `${givenName} ${familyName}`;
   if (givenName) return givenName;
@@ -33,7 +54,9 @@ function fixReversedName(displayName: string, givenName: string, familyName: str
   return displayName;
 }
 
-// READ: Pull from Google Contacts → Supabase (last-write-wins + deletion sync)
+// READ: Pull from Google Contacts → Supabase.
+// Google is master per field, except fields a person edited in Humble Hello.
+// Those stay, and are written back, until Google itself changes after that write lands.
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
 
@@ -50,71 +73,104 @@ export async function GET(req: Request) {
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   try {
-    const accessToken = await getValidAccessToken(userId);
+    if (searchParams.get("enqueue") === "1") {
+      await inngest.send({ name: "tom/contacts.sync", data: { userId } });
+      return NextResponse.json({
+        queued: true,
+        synced: 0,
+        message: "Google sync is running in the background, one page at a time.",
+      });
+    }
 
-    // Get stored sync token for this user
-    const { data: userData } = await supabase
+    const accessToken = await getValidAccessToken(userId);
+    const identity = await loadAccountIdentity(supabase, userId);
+
+    const rich = await supabase
       .from("tom_users")
-      .select("google_sync_token")
+      .select("google_sync_token, google_sync_page_token, google_sync_mode")
       .eq("id", userId)
       .single();
 
-    const storedSyncToken = userData?.google_sync_token || null;
-    const pageToken = searchParams.get("pageToken") || undefined;
+    let storedSyncToken: string | null = null;
+    let storedPageToken: string | null = null;
+    let storedMode: string | null = null;
+    if (rich.error) {
+      const basic = await supabase
+        .from("tom_users")
+        .select("google_sync_token")
+        .eq("id", userId)
+        .single();
+      storedSyncToken = basic.data?.google_sync_token || null;
+    } else {
+      storedSyncToken = rich.data?.google_sync_token || null;
+      storedPageToken = rich.data?.google_sync_page_token || null;
+      storedMode = rich.data?.google_sync_mode || null;
+    }
 
-    // Build request URL — use syncToken if available for delta sync
+    const requestPlan = planSyncRequest({
+      storedSyncToken,
+      storedPageToken,
+      storedMode,
+      requestedPageToken: searchParams.get("pageToken"),
+      forceFull: searchParams.get("full") === "1",
+    });
+
+    // One page per call. The caller (Inngest) continues with nextPageToken.
     const url = new URL("https://people.googleapis.com/v1/people/me/connections");
     url.searchParams.set(
       "personFields",
       "names,emailAddresses,phoneNumbers,birthdays,events,addresses,organizations,biographies,metadata"
     );
     url.searchParams.set("pageSize", "100");
-
-    // If we have a sync token and no pageToken, use delta sync
-    // Delta sync only returns changed/deleted contacts since last sync
-    if (storedSyncToken && !pageToken) {
-      url.searchParams.set("syncToken", storedSyncToken);
-      url.searchParams.set("requestSyncToken", "true");
-    } else {
-      // Full sync — request a new sync token at the end
-      url.searchParams.set("requestSyncToken", "true");
-      if (pageToken) url.searchParams.set("pageToken", pageToken);
+    url.searchParams.set("requestSyncToken", "true");
+    if (requestPlan.useSyncToken && requestPlan.syncToken) {
+      url.searchParams.set("syncToken", requestPlan.syncToken);
     }
+    if (requestPlan.pageToken) url.searchParams.set("pageToken", requestPlan.pageToken);
 
     const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
-    // Sync token can become invalid — fall back to full sync
-    if (res.status === 410) {
-      console.log("Sync token expired, falling back to full sync");
-      await supabase
-        .from("tom_users")
-        .update({ google_sync_token: null })
-        .eq("id", userId);
+    const cursorWrite = planCursorWrite({
+      httpStatus: res.status,
+      nextPageToken: null,
+      nextSyncToken: null,
+      requestMode: requestPlan.mode,
+    });
 
+    // Sync token can become invalid. Clear it and let the next run start a full sync.
+    if (res.status === 410) {
+      console.log("Sync token expired. Next run will start a full sync.");
+      await saveSyncCursor(userId, cursorWrite);
       return NextResponse.json({
         synced: 0,
         deleted: 0,
         nextPageToken: null,
         has_more: false,
+        mode: "full",
         sync_token_expired: true,
-        message: "Sync token expired — full sync will run on next call",
+        restart_full: true,
+        message: "Sync token expired. A full sync continues on the next run.",
       });
+    }
+
+    if (!res.ok) {
+      const errText = await res.text();
+      return NextResponse.json({ error: errText || "Google sync failed" }, { status: res.status });
     }
 
     const data = await res.json();
     const contacts = data.connections || [];
     const nextPageToken = data.nextPageToken || null;
     const newSyncToken = data.nextSyncToken || null;
-
-    // Save new sync token when we reach the last page
-    if (newSyncToken && !nextPageToken) {
-      await supabase
-        .from("tom_users")
-        .update({ google_sync_token: newSyncToken })
-        .eq("id", userId);
-    }
+    const progress = planCursorWrite({
+      httpStatus: 200,
+      nextPageToken,
+      nextSyncToken: newSyncToken,
+      requestMode: requestPlan.mode,
+    });
+    await saveSyncCursor(userId, progress);
 
     let synced = 0;
     let deleted = 0;
@@ -122,6 +178,7 @@ export async function GET(req: Request) {
     let life_events_added = 0;
     let google_wins = 0;
     let tom_wins = 0;
+    let email_collisions = 0;
 
     for (const person of contacts) {
       const resourceName = person.resourceName;
@@ -219,73 +276,44 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
       )?.updateTime || null;
       const googleCreatedAt = googleUpdatedAt;
 
-      const { data: existing } = await supabase
-        .from("tom_contacts")
-        .select("id, created_at, full_name, email, phone, company, job_title, notes, home_address, birthday, tom_ai_updated_at, google_resource_name")
-        .eq("user_id", userId)
-        .eq("google_resource_name", resourceName)
-        .maybeSingle();
+      const phonesArray = person.phoneNumbers?.map((p: any) => ({
+        number: fmtPhone(p.value),
+        type: p.type === "mobile" ? "cell" : p.type === "work" ? "work" : "home",
+        primary: false,
+      })) || [];
+      if (phonesArray.length > 0) phonesArray[0].primary = true;
+
+      const incoming = {
+        full_name: fullName,
+        email: normalizeEmail(allEmails[0] || googleEmail),
+        phone: phonesArray[0]?.number || (googlePhone ? fmtPhone(googlePhone) : null),
+        company: googleCompany,
+        job_title: googleJobTitle,
+        home_address: googleAddress,
+        birthday,
+      };
+
+      const { data: existing } = await loadContactByResource(supabase, userId, resourceName);
 
       let contactId: string = "";
       if (existing) {
-        const tomUpdatedAt = existing.tom_ai_updated_at ? new Date(existing.tom_ai_updated_at) : null;
-        const googleUpdatedDate = googleUpdatedAt ? new Date(googleUpdatedAt) : null;
-        const googleShouldWin = googleUpdatedDate && (!tomUpdatedAt || googleUpdatedDate > tomUpdatedAt);
-
-        if (googleShouldWin) {
-          // Build phones array from all Google phones
-          const phonesArray = person.phoneNumbers?.map((p: any) => ({
-            number: fmtPhone(p.value),
-            type: p.type === "mobile" ? "cell" : p.type === "work" ? "work" : "home",
-            primary: false,
-          })) || [];
-          if (phonesArray.length > 0) phonesArray[0].primary = true;
-
-          const updates: any = {
-            last_synced_at: new Date().toISOString(),
-            ...(allEmails.length > 0 && {
-              all_emails: allEmails,
-              email: allEmails[0],
-            }),
-            ...(phonesArray.length > 0 && {
-              phones: phonesArray,
-              all_phones: allPhones,
-              phone: phonesArray[0]?.number || null,
-            }),
-            ...(googleCompany && { company: googleCompany }),
-            ...(googleJobTitle && { job_title: googleJobTitle }),
-            ...(googleAddress && { home_address: googleAddress }),
-            ...(birthday && { birthday }),
-            ...(fullName && { full_name: fullName }),
-          };
-          await supabase.from("tom_contacts").update(updates).eq("id", existing.id).eq("user_id", userId);
-          google_wins++;
-        } else {
-          // Humble Hello wins — push our data back to Google, still sync arrays
-          tom_wins++;
-          const updates: any = {
-            last_synced_at: new Date().toISOString(),
-            ...(allEmails.length > 0 && { all_emails: allEmails }),
-            ...(allPhones.length > 0 && { all_phones: allPhones }),
-          };
-          await supabase.from("tom_contacts").update(updates).eq("id", existing.id).eq("user_id", userId);
-          try {
-            await updateGoogleContact(accessToken, resourceName, {
-              full_name: existing.full_name,
-              email: existing.email,
-              phone: existing.phone,
-              company: existing.company,
-              job_title: existing.job_title,
-              notes: existing.notes,
-              address: existing.home_address,
-              birthday: existing.birthday,
-            });
-          } catch (e) {
-            console.error("Push to Google failed:", e);
-          }
-        }
-
-        contactId = existing.id;
+        const applied = await applyGoogleToExisting(
+          supabase,
+          userId,
+          accessToken,
+          existing,
+          resourceName,
+          incoming,
+          allEmails,
+          allPhones,
+          phonesArray,
+          googleUpdatedAt,
+          identity
+        );
+        contactId = applied.contactId || "";
+        google_wins += applied.fromGoogle;
+        tom_wins += applied.kept;
+        if (applied.collision) email_collisions++;
       } else {
           const fixedName = fixReversedName(fullName, givenName, familyName);
 
@@ -296,58 +324,73 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
             if (guard !== "allow") continue;
           }
 
-          // Check if contact already exists by email before inserting.
-          // maybeSingle() returns no row when this email is already on more
-          // than one contact, and the old code then inserted another copy.
-          let existingByEmail: { id: string; phone?: string | null } | null = null;
-          let emailAlreadyStored = false;
+          // A failed lookup must not insert another copy. maybeSingle() used to
+          // return no row when this email was already on more than one contact.
+          let owners: { id: string; full_name?: string | null; google_resource_name?: string | null }[] = [];
           if (googleEmail) {
-            const emailMatch = await findContactsByEmail(supabase, userId, googleEmail);
-            if (emailMatch.status === "one") existingByEmail = emailMatch.contact;
-            else if (emailMatch.status === "many" || emailMatch.status === "error") emailAlreadyStored = true;
+            const emailMatch = await findContactsByEmail(
+              supabase,
+              userId,
+              googleEmail,
+              "id, full_name, email, google_resource_name"
+            );
+            if (emailMatch.status === "error") {
+              console.warn(`Skipping Google insert; could not check whether ${googleEmail} is already stored`);
+              continue;
+            }
+            owners = emailMatch.status === "one"
+              ? [emailMatch.contact]
+              : emailMatch.status === "many"
+                ? emailMatch.contacts
+                : [];
+          }
+          const emailDecision = emailAssignmentDecision({
+            incomingEmail: googleEmail,
+            incomingName: fixedName,
+            incomingResource: resourceName,
+            owners,
+          });
+
+          if (emailDecision === "reject") {
+            // This address already belongs to a different person, or to more
+            // than one row. Do not attach it here and do not create another.
+            email_collisions++;
+            console.warn(`Skipped Google contact ${fixedName}: email already belongs to someone else`);
+            continue;
           }
 
-        if (emailAlreadyStored) {
-          console.warn(`Skipping Google insert; ${googleEmail} is already on more than one contact`);
-          continue;
-        }
-
-        if (existingByEmail) {
-          await supabase
-            .from("tom_contacts")
-            .update({
-              google_resource_name: resourceName,
-              last_synced_at: new Date().toISOString(),
-              // Don't replace a phone Humble Hello already stored. Google can fill a blank.
-              ...(googlePhone && !existingByEmail.phone && { phone: fmtPhone(googlePhone) }),
-              ...(googleCompany && { company: googleCompany }),
-              ...(googleJobTitle && { job_title: googleJobTitle }),
-            })
-            .eq("id", existingByEmail.id)
-            .eq("user_id", userId);
-          contactId = existingByEmail.id;
-          google_wins++;
-        } else {
-          // Determine if this was manually created in Google
-          // A contact is "manual" if it has a name but came from Google directly
-          // (as opposed to being scanned from email signatures or calendar)
+          if (emailDecision === "same_person" && owners[0]) {
+            const { data: linked } = await loadContactById(supabase, userId, owners[0].id);
+            if (linked && !linked.google_resource_name) {
+              const applied = await applyGoogleToExisting(
+                supabase,
+                userId,
+                accessToken,
+                linked,
+                resourceName,
+                { ...incoming, full_name: linked.full_name || fixedName },
+                allEmails,
+                allPhones,
+                phonesArray,
+                googleUpdatedAt,
+                identity
+              );
+              contactId = applied.contactId || "";
+              google_wins += applied.fromGoogle;
+              tom_wins += applied.kept;
+            } else if (linked?.google_resource_name && linked.google_resource_name !== resourceName) {
+              email_collisions++;
+            } else if (linked) {
+              contactId = linked.id;
+            }
+          } else {
+          // A contact is "manual" if it has a name and a phone or email from Google.
           const isManualContact = !!fixedName && (googlePhone || googleEmail);
 
           if (isManualContact) {
-            // Auto-import directly — user manually created this, trust it
-            const phonesArray = person.phoneNumbers?.map((p: any) => ({
-              number: fmtPhone(p.value),
-              type: p.type === "mobile" ? "cell" : p.type === "work" ? "work" : "home",
-              primary: false,
-            })) || [];
-            if (phonesArray.length > 0) phonesArray[0].primary = true;
-
-            const { data: newContact } = await supabase
-              .from("tom_contacts")
-              .insert({
-                user_id: userId,
+            const created = await createFromGoogle(supabase, userId, resourceName, {
                 full_name: fixedName,
-                email: googleEmail || null,
+                email: normalizeEmail(googleEmail),
                 all_emails: allEmails.length > 0 ? allEmails : (googleEmail ? [googleEmail] : []),
                 phone: googlePhone ? fmtPhone(googlePhone) : null,
                 phones: phonesArray,
@@ -357,19 +400,15 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
                 home_address: googleAddress || null,
                 notes: googleBio || null,
                 birthday: birthday || null,
-                google_resource_name: resourceName,
                 last_synced_at: new Date().toISOString(),
-                // High confidence since manually created
                 relationship_strength: 65,
                 relationship_health: "warm",
                 manually_created: true,
                 tier_override: false,
-              })
-              .select("id")
-              .single();
+              }, identity);
 
-            if (newContact) {
-              contactId = newContact.id;
+            if (created.contactId) {
+              contactId = created.contactId;
               synced++;
               console.log(`Auto-imported manual Google contact: ${fixedName}`);
             }
@@ -458,9 +497,12 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
       life_events_added,
       google_wins,
       tom_wins,
+      email_collisions,
       nextPageToken,
       has_more: !!nextPageToken,
-      sync_token_saved: !!(newSyncToken && !nextPageToken),
+      mode: progress.mode,
+      restart_full: false,
+      sync_token_saved: progress.finished && !!progress.syncToken,
       pending: pendingCount || 0,
     });
   } catch (e: any) {

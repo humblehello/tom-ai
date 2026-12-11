@@ -42,6 +42,17 @@ export function insertDecision(lookup: ExistingContactLookup): "insert" | "skip"
   return lookup.status === "none" ? "insert" : "skip";
 }
 
+/**
+ * True when this address must not be written onto selfId.
+ * A failed or ambiguous lookup fails closed so we do not copy the address
+ * onto a second person.
+ */
+export function emailWriteBlocked(lookup: ExistingContactLookup, selfId?: string | null): boolean {
+  if (lookup.status === "none") return false;
+  if (lookup.status === "one") return lookup.contact.id !== selfId;
+  return true;
+}
+
 function fromRows(
   rows: ExistingContactRow[] | null | undefined,
   errored: boolean

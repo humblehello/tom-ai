@@ -1,4 +1,10 @@
 import { googlePhoneType } from "./phone-label";
+import { scrubForeignAssignment, type AccountIdentity, type SubjectRef } from "./owner-block";
+
+export interface GoogleOwnerGuard {
+  identity: AccountIdentity;
+  subject: SubjectRef;
+}
 
 const PEOPLE_API = "https://people.googleapis.com/v1";
 
@@ -74,9 +80,15 @@ export async function updateGoogleContact(
     job_title?: string | null;
     full_name?: string;
     email?: string | null;
+    /** Drop the account owner's phone, email, and signature before they reach Google. */
+    guard?: GoogleOwnerGuard | null;
   }
 ): Promise<UpdateResult> {
   try {
+    if (updates.guard) {
+      const scrubbed = scrubForeignAssignment(updates, updates.guard.identity, updates.guard.subject);
+      updates = { ...updates, ...scrubbed };
+    }
     const current = await getGoogleContact(accessToken, resourceName);
     if (!current || !current.etag) return { success: false, error: "could not fetch current Google contact (missing etag)" };
 
@@ -115,10 +127,20 @@ export async function updateGoogleContact(
       body.phoneNumbers = [];
       personFields.push("phoneNumbers");
     } else if (updates.phone) {
+      // Make this the primary number. Appending left the old number first, and the
+      // next Google pull copied that old number back over the edit. Compare digits
+      // so a formatting difference is not treated as a second number.
       const existing = current.phoneNumbers || [];
-      const alreadyHas = existing.some((p: any) => phoneDigits(p.value) === phoneDigits(updates.phone));
-      if (!alreadyHas) {
-        body.phoneNumbers = [...existing, { value: updates.phone, type: "mobile" }];
+      const target = updates.phone.trim();
+      const targetDigits = phoneDigits(target);
+      const alreadyPrimary = targetDigits
+        ? phoneDigits(existing[0]?.value) === targetDigits
+        : (existing[0]?.value || "").trim() === target;
+      if (!alreadyPrimary) {
+        const rest = existing.filter((p: any) =>
+          targetDigits ? phoneDigits(p.value) !== targetDigits : (p.value || "").trim() !== target
+        );
+        body.phoneNumbers = [{ value: target, type: "mobile" }, ...rest];
         personFields.push("phoneNumbers");
       }
     }
@@ -291,12 +313,16 @@ export async function updateGoogleContact(
         `updateGoogleContact: refusing to delete email for ${resourceName} — email is the primary contact key and cannot be removed via this path. Use deleteGoogleContact to remove the entire contact.`
       );
     } else if (updates.email) {
+      // Make this the primary address. Appending kept the old address first, so the
+      // next pull restored it and the correction looked lost.
       const existing = current.emailAddresses || [];
-      const alreadyHas = existing.some(
-        (e: any) => e.value?.toLowerCase() === updates.email?.toLowerCase()
-      );
-      if (!alreadyHas) {
-        body.emailAddresses = [...existing, { value: updates.email, type: "work" }];
+      const target = updates.email.trim();
+      const alreadyPrimary = (existing[0]?.value || "").trim().toLowerCase() === target.toLowerCase();
+      if (!alreadyPrimary) {
+        const rest = existing.filter(
+          (e: any) => (e.value || "").trim().toLowerCase() !== target.toLowerCase()
+        );
+        body.emailAddresses = [{ value: target, type: "work" }, ...rest];
         personFields.push("emailAddresses");
       }
     }
@@ -366,9 +392,14 @@ export async function createGoogleContact(
     address?: any;
     company?: string | null;
     job_title?: string | null;
+    guard?: GoogleOwnerGuard | null;
   }
 ): Promise<string | null> {
   try {
+    if (contact.guard) {
+      const scrubbed = scrubForeignAssignment(contact, contact.guard.identity, contact.guard.subject);
+      contact = { ...contact, ...scrubbed };
+    }
     const nameParts = contact.full_name.trim().split(/\s+/);
     const givenName = nameParts[0];
     const familyName = nameParts.slice(1).join(" ");

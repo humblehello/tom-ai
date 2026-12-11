@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { RELATIONSHIP_INDEX_CAPS, type Plan } from "@/app/lib/plan";
+import { emailWriteBlocked, findContactsByEmail } from "../../../lib/contact-dedupe";
 
 // Plan → caps mapping is centralized in app/lib/plan.ts (RELATIONSHIP_INDEX_CAPS).
 // Trial users get Free-tier extension caps (extension is a Pro+ benefit).
@@ -174,10 +175,14 @@ export async function POST(req: NextRequest) {
         enrichedFields.push("job_title");
       }
 
-      // Fill in email only if missing AND we have one from the extension
+      // Fill in email only if this contact has none and the address is not
+      // already on a different person. A failed lookup does not count as free.
       if (email && !existingContact.email) {
-        updates.email = email;
-        enrichedFields.push("email");
+        const owners = await findContactsByEmail(supabase, user.id, email);
+        if (!emailWriteBlocked(owners, existingContact.id)) {
+          updates.email = email;
+          enrichedFields.push("email");
+        }
       }
 
       const { error: updateErr } = await supabase
