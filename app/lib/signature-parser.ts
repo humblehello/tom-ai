@@ -8,6 +8,9 @@
  * in the plain-text part, so those numbers failed to match while a compact
  * quoted "M 214.796.4212" still did. This module only reads the sender's new
  * content, and only keeps a signature whose name matches that sender.
+ * It also skips a message that is not one-to-one: more than one other person
+ * in To and Cc, more than one From address, a mailing list, or an
+ * undisclosed-recipients blast. A signature in that mail is not saved.
  */
 
 import { googlePhoneType, type SignaturePhoneLabel } from "./phone-label";
@@ -77,6 +80,7 @@ export interface SignatureParseResult {
     | "name_mismatch"
     | "ambiguous_signature"
     | "no_signature_name"
+    | "multi_party"
     | "empty";
   signatureName: string | null;
   nameMatches: boolean;
@@ -148,6 +152,65 @@ export function headerValue(headers: MailHeader[] | null | undefined, name: stri
   if (!headers) return "";
   const found = headers.find((header) => header.name.toLowerCase() === name.toLowerCase());
   return found?.value || "";
+}
+
+const EMAIL_PATTERN = /[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi;
+
+/** Distinct email addresses in a header, lowercased. */
+export function emailAddressesIn(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return [...new Set((raw.match(EMAIL_PATTERN) || []).map((email) => email.toLowerCase()))];
+}
+
+/**
+ * Why a message is not a private one-to-one, or null when it is safe to read
+ * the sender's signature.
+ *
+ * One-to-one means one From address and exactly one other person in To + Cc.
+ * The sender's own address does not count as that other person. When To and
+ * Cc are both absent, the recipient list is unknown and this returns null so
+ * older callers that only pass From keep working. Gmail full-format fetches
+ * include To and Cc.
+ */
+export function multiPartyReason(
+  headers: MailHeader[] | null | undefined,
+  senderEmail?: string | null
+): "multiple_recipients" | "multiple_from" | "mailing_list" | "undisclosed_recipients" | null {
+  if (!headers?.length) return null;
+
+  const fromRaw = headerValue(headers, "from");
+  const fromAddresses = emailAddressesIn(fromRaw);
+  if (fromAddresses.length > 1) return "multiple_from";
+
+  const listSignal =
+    headerValue(headers, "list-id") ||
+    headerValue(headers, "list-unsubscribe") ||
+    headerValue(headers, "mailing-list") ||
+    headerValue(headers, "x-mailing-list");
+  if (listSignal.trim()) return "mailing_list";
+  const precedence = headerValue(headers, "precedence").trim().toLowerCase();
+  if (precedence === "list" || precedence === "bulk") return "mailing_list";
+
+  const toRaw = headerValue(headers, "to");
+  const ccRaw = headerValue(headers, "cc");
+  if (!toRaw && !ccRaw) return null;
+
+  const toAddresses = emailAddressesIn(toRaw);
+  const ccAddresses = emailAddressesIn(ccRaw);
+  if (/undisclosed-recipients/i.test(`${toRaw}\n${ccRaw}`) && toAddresses.length + ccAddresses.length === 0) {
+    return "undisclosed_recipients";
+  }
+
+  const sender = (senderEmail || fromAddresses[0] || "").trim().toLowerCase();
+  const recipients = new Set([...toAddresses, ...ccAddresses]);
+  if (sender) recipients.delete(sender);
+  if (recipients.size > 1) return "multiple_recipients";
+  return null;
+}
+
+/** True when at least one parsed message was not skipped as multi-party. */
+export function hasOneToOneSignatureSource(results: SignatureParseResult[]): boolean {
+  return results.some((result) => result.skipReason !== "multi_party");
 }
 
 export function parseAddress(raw: string | null | undefined): { name: string; email: string } {
@@ -466,6 +529,11 @@ export function parseSenderSignature(input: SignatureParseInput): SignatureParse
   // so an out-of-office notice in the quoted thread does not drop the reply.
   if (isAutoReply({ headers: input.headers, subject, body: "" })) {
     return { ...EMPTY_RESULT, skipReason: "auto_reply" };
+  }
+  // A group thread, list, or hidden blast is not a private signature.
+  // Leave newContent empty so callers cannot mine the body for an address.
+  if (multiPartyReason(input.headers, senderEmail)) {
+    return { ...EMPTY_RESULT, skipReason: "multi_party" };
   }
 
   const names = senderNamesOf(input, from.name);

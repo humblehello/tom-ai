@@ -6,7 +6,9 @@ import { auditContactPhones } from "./phone-audit";
 import { phoneDisplayLabel } from "./phone-label";
 import {
   htmlToNewContent,
+  hasOneToOneSignatureSource,
   mergeSignatureParses,
+  multiPartyReason,
   parseSenderSignature,
   phoneDigits,
   signatureFieldUpdates,
@@ -389,6 +391,130 @@ M 480.555.0100
     assert.equal(phoneDisplayLabel({ type: "work", label: "office" }), "office");
     assert.equal(phoneDisplayLabel({ type: "cell", label: "mobile" }), "cell");
     assert.equal(phoneDisplayLabel({ type: "cell" }), "cell");
+  });
+});
+
+const WES_SIGNATURE = `Wes Dobias
+VP of Operations
+Hoodz
+Office: (480) 264-6344
+Direct: (480) 702-2750
+`;
+
+function wesMessage(headers: { name: string; value: string }[]) {
+  return parseSenderSignature({
+    bodyText: WES_SIGNATURE,
+    senderName: "Wes Dobias",
+    senderEmail: "wes.dobias@hoodz.us.com",
+    headers,
+  });
+}
+
+describe("one-to-one messages only", () => {
+  const from = { name: "From", value: "Wes Dobias <wes.dobias@hoodz.us.com>" };
+
+  it("keeps a signature when there is exactly one other recipient", () => {
+    const parsed = wesMessage([
+      from,
+      { name: "To", value: "Tom Rector <tom@thumbprint.com>" },
+    ]);
+    assert.equal(parsed.skipped, false);
+    assert.deepEqual(digitsOf(parsed), ["direct:4807022750", "office:4802646344"]);
+    assert.equal(parsed.job_title, "VP of Operations");
+    assert.equal(parsed.company, "Hoodz");
+  });
+
+  it("still reads a signature when the sender copied themselves", () => {
+    const parsed = wesMessage([
+      from,
+      { name: "To", value: "Wes Dobias <wes.dobias@hoodz.us.com>, Tom Rector <tom@thumbprint.com>" },
+    ]);
+    assert.equal(parsed.skipped, false);
+    assert.equal(parsed.acceptedPhones.length, 2);
+  });
+
+  it("does not extract phones, title, or company from a message with several To recipients", () => {
+    const parsed = wesMessage([
+      from,
+      { name: "To", value: "Tom Rector <tom@thumbprint.com>, Kirk Meyer <kmeyer@thumbprint.com>" },
+    ]);
+    assert.equal(parsed.skipped, true);
+    assert.equal(parsed.skipReason, "multi_party");
+    assert.equal(parsed.newContent, "");
+    assert.equal(parsed.acceptedPhones.length, 0);
+    assert.equal(parsed.job_title, null);
+    assert.equal(parsed.company, null);
+    assert.equal(multiPartyReason([
+      from,
+      { name: "To", value: "Tom Rector <tom@thumbprint.com>, Kirk Meyer <kmeyer@thumbprint.com>" },
+    ], "wes.dobias@hoodz.us.com"), "multiple_recipients");
+    const update = signatureFieldUpdates(parsed, {});
+    assert.deepEqual(update.updates, {});
+    assert.deepEqual(update.googlePhones, []);
+  });
+
+  it("treats an extra Cc as another person, including a reply-all", () => {
+    const parsed = wesMessage([
+      from,
+      { name: "To", value: "Tom Rector <tom@thumbprint.com>" },
+      { name: "Cc", value: "Kirk Meyer <kmeyer@thumbprint.com>" },
+    ]);
+    assert.equal(parsed.skipReason, "multi_party");
+    assert.equal(parsed.acceptedPhones.length, 0);
+    assert.equal(parsed.newContent, "");
+  });
+
+  it("does not read a mailing list, even when To shows one address", () => {
+    const headers = [
+      from,
+      { name: "To", value: "Owners <owners@hoodz.us.com>" },
+      { name: "List-Id", value: "<owners.hoodz.us.com>" },
+    ];
+    const parsed = wesMessage(headers);
+    assert.equal(parsed.skipReason, "multi_party");
+    assert.equal(multiPartyReason(headers, "wes.dobias@hoodz.us.com"), "mailing_list");
+    assert.equal(parsed.job_title, null);
+  });
+
+  it("does not read an undisclosed-recipients blast", () => {
+    const headers = [
+      from,
+      { name: "To", value: "undisclosed-recipients:;" },
+    ];
+    assert.equal(multiPartyReason(headers, "wes.dobias@hoodz.us.com"), "undisclosed_recipients");
+    assert.equal(wesMessage(headers).skipReason, "multi_party");
+  });
+
+  it("does not read a message with more than one From address", () => {
+    const headers = [
+      { name: "From", value: "Wes Dobias <wes.dobias@hoodz.us.com>, Ada Lovelace <ada@hoodz.us.com>" },
+      { name: "To", value: "Tom Rector <tom@thumbprint.com>" },
+    ];
+    assert.equal(multiPartyReason(headers, "wes.dobias@hoodz.us.com"), "multiple_from");
+    assert.equal(wesMessage(headers).acceptedPhones.length, 0);
+  });
+
+  it("keeps today's behavior when To and Cc were not passed", () => {
+    const parsed = wesMessage([from]);
+    assert.equal(parsed.skipped, false);
+    assert.equal(parsed.acceptedPhones.length, 2);
+    assert.equal(multiPartyReason([from], "wes.dobias@hoodz.us.com"), null);
+  });
+
+  it("lets a one-to-one message stand when another message from the same person was a group", () => {
+    const group = wesMessage([
+      from,
+      { name: "To", value: "Tom Rector <tom@thumbprint.com>, Kirk Meyer <kmeyer@thumbprint.com>" },
+    ]);
+    const direct = wesMessage([
+      from,
+      { name: "To", value: "Tom Rector <tom@thumbprint.com>" },
+    ]);
+    const merged = mergeSignatureParses([group, direct]);
+    assert.equal(merged.skipped, false);
+    assert.deepEqual(digitsOf(merged), ["direct:4807022750", "office:4802646344"]);
+    assert.equal(hasOneToOneSignatureSource([group]), false);
+    assert.equal(hasOneToOneSignatureSource([group, direct]), true);
   });
 });
 

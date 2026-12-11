@@ -10,6 +10,7 @@ import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import {
   collectPhoneOwners,
   extractBodiesFromPayload,
+  hasOneToOneSignatureSource,
   internalEmployeesFromContacts,
   isAutoReply,
   mergeSignatureParses,
@@ -349,10 +350,14 @@ ${e.body}
       if (byEmail.status === "one") contact = byEmail.contact;
       else if (byEmail.status === "many" || byEmail.status === "error") continue;
 
+      const senderParses = parsesBySender.get(personEmail) || [];
       const signatureDecision = signatureFieldUpdates(
-        mergeSignatureParses(parsesBySender.get(personEmail) || []),
+        mergeSignatureParses(senderParses),
         contact || {}
       );
+      // Group, list, and hidden-blast mail is parsed as multi_party and contributes
+      // no body. Do not keep an address the model still returned from that mail.
+      const signatureAddress = hasOneToOneSignatureSource(senderParses) ? person.address : null;
 
       if (!contact) {
         // ── New contact — must pass ALL quality gates ──
@@ -380,14 +385,14 @@ ${e.body}
             phone: signatureDecision.updates.phone || null,
             phones: signatureDecision.updates.phones || null,
             all_phones: signatureDecision.updates.all_phones || null,
-            home_address: person.address || null,
+            home_address: signatureAddress || null,
             last_emailed_at: lastEmailDate,
             email_count: emailCount,
             last_synced_at: new Date().toISOString(),
             field_provenance: fillBlankFields(null, {
               email: personEmail,
               phone: signatureDecision.updates.phone || null,
-              home_address: person.address,
+              home_address: signatureAddress,
               full_name: person.full_name,
             }, ["email", "phone", "home_address", "full_name"], "scrape").field_provenance,
           },
@@ -400,7 +405,7 @@ ${e.body}
             email: personEmail,
             phone: signatureDecision.updates.phone || null,
             phones: signatureDecision.googlePhones,
-            address: person.address,
+            address: signatureAddress,
             guard: { identity, subject: { name: person.full_name, emails: [personEmail] } },
           });
 
@@ -450,7 +455,7 @@ ${e.body}
           phone: signatureDecision.updates.phone || null,
           phones: signatureDecision.updates.phones || null,
           all_phones: signatureDecision.updates.all_phones || null,
-          home_address: personWasSender && person.address?.streetAddress ? person.address : null,
+          home_address: personWasSender && signatureAddress?.streetAddress ? signatureAddress : null,
         },
         ["phone", "phones", "all_phones", "home_address"],
         "scrape"
@@ -472,6 +477,10 @@ ${e.body}
       }
 
       const updates: Record<string, any> = { ...filled };
+      if (person.email && !contact.email) {
+        updates.email = personEmail;
+        logs.push({ field_updated: "email", old_value: null, new_value: personEmail });
+      }
 
       updates.last_emailed_at = lastEmailDate;
       updates.email_count = (contact.email_count || 0) + emailCount;
