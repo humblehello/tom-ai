@@ -6,6 +6,7 @@ import { isBlockedEmail } from "@/app/lib/contact-blocklist";
 import { fillBlankFields } from "../../../lib/contactFieldPolicy";
 import { emailTakenBySomeoneElse, insertContact, updateContact } from "../../../lib/contactWrite";
 import { findContactsByEmail } from "../../../lib/contact-dedupe";
+import { hasGenuineOutbound, junkInboundReason } from "../../../lib/inbound-screen";
 import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import {
   collectPhoneOwners,
@@ -156,6 +157,7 @@ export async function POST(req: NextRequest) {
           html: bodies.html,
           // Only the sender's new content — not the quoted thread
           body,
+          outboundText: msg.folder === "sent" ? (bodies.text || "").slice(0, 4000) : "",
           primary_sender_email: extractEmailAddress(from),
         };
       })
@@ -164,6 +166,8 @@ export async function POST(req: NextRequest) {
     // ── Step 3: Build two-way contact map ──
     const receivedFrom = new Set<string>();
     const sentTo = new Set<string>();
+    const sentBodies: Record<string, string[]> = {};
+    const inboxHeaders: Record<string, { name: string; value: string }[]> = {};
     const emailDates: Record<string, string> = {};
     const emailCounts: Record<string, number> = {};
 
@@ -174,6 +178,7 @@ export async function POST(req: NextRequest) {
           receivedFrom.add(addr);
           emailDates[addr] = email.date;
           emailCounts[addr] = (emailCounts[addr] || 0) + 1;
+          if (!inboxHeaders[addr]) inboxHeaders[addr] = email.headers || [];
         }
       } else {
         const addr = extractEmailAddress(email.to);
@@ -181,12 +186,19 @@ export async function POST(req: NextRequest) {
           sentTo.add(addr);
           emailDates[addr] = email.date;
           emailCounts[addr] = (emailCounts[addr] || 0) + 1;
+          const bodies = sentBodies[addr] || [];
+          if (email.outboundText) bodies.push(email.outboundText);
+          sentBodies[addr] = bodies;
         }
       }
     }
 
+    // A sent message counts only when it is not an ARF / qualifier auto-reply.
     const twoWayEmails = new Set(
-      [...receivedFrom].filter(e => sentTo.has(e))
+      [...receivedFrom].filter((addr) => {
+        if (!sentTo.has(addr)) return false;
+        return hasGenuineOutbound((sentBodies[addr] || []).map((body) => ({ body }))).genuine;
+      })
     );
 
     // ── Step 4: Use Claude to extract + score contacts ──
@@ -366,6 +378,7 @@ ${e.body}
         const isClean = !isBlockedSender(personEmail);
 
         if (!isTwoWay || !isFrequent || !isClean) continue;
+        if (junkInboundReason(personEmail, inboxHeaders[personEmail] || [])) continue;
         const emailDecision = await emailTakenBySomeoneElse(
           supabase,
           effectiveUserId,
