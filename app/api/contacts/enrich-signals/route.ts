@@ -4,9 +4,12 @@ import { createClient } from "@supabase/supabase-js";
 import { getValidAccessToken } from "../../../lib/google";
 import { createGoogleContact, updateGoogleContact } from "../../../lib/googleContacts";
 import { contactImportGuard } from "../../../lib/contactGuard";
+import { fillBlankFields } from "../../../lib/contactFieldPolicy";
+import { insertContact, selectContacts, updateContact } from "../../../lib/contactWrite";
 import { findContactsByEmail, insertDecision } from "../../../lib/contact-dedupe";
 import { isAutoReplyTemplate } from "../../../lib/auto-reply-templates";
 import { junkInboundReason, screenInboundSender, type SentMessage } from "../../../lib/inbound-screen";
+import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import {
   collectPhoneOwners,
   extractBodiesFromPayload,
@@ -90,17 +93,21 @@ async function recordPhoneConflicts(
 async function processSignatures(userId: string, batchSize: number) {
   const accessToken = await getValidAccessToken(userId);
   const context = await loadSignatureContext(userId);
+  const identity = await loadAccountIdentity(supabase, userId);
 
   // Pick contacts with emails, not yet signature-scanned, prioritize by email count
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const { data: contacts } = await supabase
-    .from("tom_contacts")
-    .select("id, full_name, email, phone, phones, job_title, company, linkedin_url, twitter_url, google_resource_name")
-    .eq("user_id", userId)
-    .not("email", "is", null)
-    .or(`signature_scanned_at.is.null,signature_scanned_at.lt.${sevenDaysAgo}`)
-    .order("email_count", { ascending: false })
-    .limit(batchSize);
+  const { data: contacts } = await selectContacts(
+    supabase,
+    "id, full_name, email, phone, phones, job_title, company, linkedin_url, twitter_url, google_resource_name",
+    (query) =>
+      query
+        .eq("user_id", userId)
+        .not("email", "is", null)
+        .or(`signature_scanned_at.is.null,signature_scanned_at.lt.${sevenDaysAgo}`)
+        .order("email_count", { ascending: false })
+        .limit(batchSize)
+  );
 
   let updated = 0;
   for (const contact of contacts || []) {
@@ -134,22 +141,32 @@ async function processSignatures(userId: string, batchSize: number) {
           folder: "inbox",
           internalEmployees: context.employees,
           phonesOnOtherContacts: context.owners.filter((owner) => owner.contactId !== contact.id),
+          accountIdentity: identity,
         }));
         await new Promise(r => setTimeout(r, 50));
       }
 
       const merged = mergeSignatureParses(parses);
       const decision = signatureFieldUpdates(merged, contact);
-      const updatePayload: any = { signature_scanned_at: new Date().toISOString(), ...decision.updates };
+      const filled = fillBlankFields(
+        contact,
+        decision.updates,
+        ["phone", "phones", "all_phones", "linkedin_url", "twitter_url", "job_title", "company"],
+        "scrape"
+      );
+      const updatePayload: any = { signature_scanned_at: new Date().toISOString(), ...filled };
 
-      await supabase.from("tom_contacts").update(updatePayload).eq("id", contact.id).eq("user_id", userId);
-      if (Object.keys(decision.updates).length > 0) updated++;
+      await updateContact(supabase, contact.id, userId, updatePayload);
+      if (Object.keys(filled).some((key) => key !== "field_provenance")) updated++;
       await recordPhoneConflicts(userId, contact, decision.conflicts);
 
-      if (decision.googlePhones.length && contact.google_resource_name) {
+      // Only write a number to Google when the fill-blank rules kept it.
+      const googlePhones = (filled.phone || filled.phones) ? decision.googlePhones : [];
+      if (googlePhones.length && contact.google_resource_name) {
         try {
           await updateGoogleContact(accessToken, contact.google_resource_name, {
-            phones: decision.googlePhones.map((phone) => ({ number: phone.number, googleType: phone.googleType })),
+            phones: googlePhones.map((phone) => ({ number: phone.number, googleType: phone.googleType })),
+            guard: { identity, subject: subjectOf(contact) },
           });
         } catch (e) {
           console.error(`Google phone append failed for ${contact.id}:`, e);
@@ -231,6 +248,7 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
   if (!listData.messages?.length) return { created: 0, pending: 0, skipped: 0 };
 
   const context = await loadSignatureContext(userId);
+  const identity = await loadAccountIdentity(supabase, userId);
   let created = 0;
   let pending = 0;
   let skipped = 0;
@@ -267,6 +285,7 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
       const subject = headerValue(headers, "Subject");
       const inboundDate = headerValue(headers, "Date");
 
+      // One email, one person. A failed or ambiguous lookup must not create another.
       const existing = await findContactsByEmail(supabase, userId, email);
       if (insertDecision(existing) === "skip") continue;
 
@@ -307,25 +326,35 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
         folder: "inbox",
         internalEmployees: context.employees,
         phonesOnOtherContacts: context.owners,
+        accountIdentity: identity,
       }), {});
 
-      const { data: newContact } = await supabase
-        .from("tom_contacts")
-        .insert({
+      const scrapedRow = {
+        full_name: fullName,
+        email: email,
+        phone: sigData.updates.phone || null,
+        phones: sigData.updates.phones || null,
+        all_phones: sigData.updates.all_phones || null,
+        job_title: sigData.updates.job_title || null,
+        company: sigData.updates.company || null,
+        linkedin_url: sigData.updates.linkedin_url || null,
+      };
+      const { data: newContact } = await insertContact(
+        supabase,
+        {
           user_id: userId,
-          full_name: fullName,
-          email: email,
-          phone: sigData.updates.phone || null,
-          phones: sigData.updates.phones || null,
-          all_phones: sigData.updates.all_phones || null,
-          job_title: sigData.updates.job_title || null,
-          company: sigData.updates.company || null,
-          linkedin_url: sigData.updates.linkedin_url || null,
+          ...scrapedRow,
           signature_scanned_at: new Date().toISOString(),
           last_synced_at: new Date().toISOString(),
-        })
-        .select()
-        .single();
+          field_provenance: fillBlankFields(
+            null,
+            scrapedRow,
+            ["full_name", "email", "phone", "job_title", "company", "linkedin_url"],
+            "scrape"
+          ).field_provenance,
+        },
+        { returning: true }
+      );
 
       if (newContact) {
         await recordPhoneConflicts(userId, newContact, sigData.conflicts);
@@ -337,6 +366,7 @@ async function createContactsFromInbox(userId: string, accessToken: string) {
             phones: sigData.googlePhones,
             company: newContact.company,
             job_title: newContact.job_title,
+            guard: { identity, subject: subjectOf(newContact) },
           });
           if (resourceName) {
             await supabase

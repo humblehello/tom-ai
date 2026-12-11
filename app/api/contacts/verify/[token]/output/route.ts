@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { emailWriteBlocked, findContactsByEmail } from "../../../../../lib/contact-dedupe";
 
 type RouteParams = { params: Promise<{ token: string }> };
 
@@ -108,8 +109,12 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
 
   if (body.phone) updates.phone = body.phone;
   if (body.work_phone) updates.work_phone = body.work_phone;
-  if (body.personal_email) updates.personal_email = body.personal_email;
-  if (body.work_email) updates.work_email = body.work_email;
+  if (body.personal_email && contact?.user_id && !(await emailWriteBlocked(await findContactsByEmail(supabase, contact.user_id, body.personal_email), contact.id))) {
+    updates.personal_email = body.personal_email;
+  }
+  if (body.work_email && contact?.user_id && !(await emailWriteBlocked(await findContactsByEmail(supabase, contact.user_id, body.work_email), contact.id))) {
+    updates.work_email = body.work_email;
+  }
   if (body.home_address?.streetAddress) updates.home_address = body.home_address;
   if (body.work_address?.streetAddress) updates.work_address = body.work_address;
   if (body.birthday) updates.birthday = body.birthday;

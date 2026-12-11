@@ -3,11 +3,15 @@ import { cookies } from "next/headers";
 import { createClient } from "@supabase/supabase-js";
 import { updateGoogleContact, createGoogleContact } from "../../../lib/googleContacts";
 import { isBlockedEmail } from "@/app/lib/contact-blocklist";
-import { findContactsByEmail, findContactsByName } from "../../../lib/contact-dedupe";
+import { fillBlankFields } from "../../../lib/contactFieldPolicy";
+import { emailTakenBySomeoneElse, insertContact, updateContact } from "../../../lib/contactWrite";
+import { findContactsByEmail } from "../../../lib/contact-dedupe";
 import { hasGenuineOutbound, junkInboundReason } from "../../../lib/inbound-screen";
+import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import {
   collectPhoneOwners,
   extractBodiesFromPayload,
+  hasOneToOneSignatureSource,
   internalEmployeesFromContacts,
   isAutoReply,
   mergeSignatureParses,
@@ -278,6 +282,7 @@ ${e.body}
       .select("id, full_name, email, all_emails, phone, phones, all_phones, last_emailed_at, deletion_suggested")
       .eq("user_id", effectiveUserId);
 
+    const identity = await loadAccountIdentity(supabase, effectiveUserId);
     const internalEmployees = internalEmployeesFromContacts(allContacts || []);
     const phoneOwners = collectPhoneOwners(allContacts || []);
     const parsesBySender = new Map<string, SignatureParseResult[]>();
@@ -294,6 +299,7 @@ ${e.body}
         subject: email.subject,
         internalEmployees,
         phonesOnOtherContacts: phoneOwners.filter((owner) => (owner.email || "").toLowerCase() !== email.primary_sender_email),
+        accountIdentity: identity,
       });
       const list = parsesBySender.get(email.primary_sender_email) || [];
       list.push(parsed);
@@ -348,24 +354,22 @@ ${e.body}
       // Phones come from the sender's own signature, never from the model and never from sent mail.
       const personWasSender = emailDetails.some(e => e.folder !== "sent" && !e.autoReply && e.primary_sender_email === personEmail);
 
-      // Try to find existing contact by email then name.
-      // An ambiguous lookup must not insert another row for the same person.
+      // Match only on email, including addresses stored in all_emails.
+      // A same-name fallback was attaching one person's signature phone onto
+      // a different person. A failed or ambiguous lookup must not insert another row.
       let contact: any = null;
-
       const byEmail = await findContactsByEmail(supabase, effectiveUserId, personEmail, "*");
       if (byEmail.status === "one") contact = byEmail.contact;
       else if (byEmail.status === "many" || byEmail.status === "error") continue;
 
-      if (!contact) {
-        const byName = await findContactsByName(supabase, effectiveUserId, person.full_name, "*");
-        if (byName.status === "one") contact = byName.contact;
-        else if (byName.status === "many" || byName.status === "error") continue;
-      }
-
+      const senderParses = parsesBySender.get(personEmail) || [];
       const signatureDecision = signatureFieldUpdates(
-        mergeSignatureParses(parsesBySender.get(personEmail) || []),
+        mergeSignatureParses(senderParses),
         contact || {}
       );
+      // Group, list, and hidden-blast mail is parsed as multi_party and contributes
+      // no body. Do not keep an address the model still returned from that mail.
+      const signatureAddress = hasOneToOneSignatureSource(senderParses) ? person.address : null;
 
       if (!contact) {
         // ── New contact — must pass ALL quality gates ──
@@ -375,10 +379,18 @@ ${e.body}
 
         if (!isTwoWay || !isFrequent || !isClean) continue;
         if (junkInboundReason(personEmail, inboxHeaders[personEmail] || [])) continue;
+        const emailDecision = await emailTakenBySomeoneElse(
+          supabase,
+          effectiveUserId,
+          personEmail,
+          null,
+          person.full_name
+        );
+        if (emailDecision !== "allow") continue;
 
-        const { data: newContact } = await supabase
-          .from("tom_contacts")
-          .insert({
+        const { data: newContact } = await insertContact(
+          supabase,
+          {
             user_id: effectiveUserId,
             google_contact_id: `email_scrape_${Date.now()}_${Math.random()}`,
             full_name: person.full_name,
@@ -386,13 +398,19 @@ ${e.body}
             phone: signatureDecision.updates.phone || null,
             phones: signatureDecision.updates.phones || null,
             all_phones: signatureDecision.updates.all_phones || null,
-            home_address: person.address || null,
+            home_address: signatureAddress || null,
             last_emailed_at: lastEmailDate,
             email_count: emailCount,
             last_synced_at: new Date().toISOString(),
-          })
-          .select()
-          .single();
+            field_provenance: fillBlankFields(null, {
+              email: personEmail,
+              phone: signatureDecision.updates.phone || null,
+              home_address: signatureAddress,
+              full_name: person.full_name,
+            }, ["email", "phone", "home_address", "full_name"], "scrape").field_provenance,
+          },
+          { returning: true }
+        );
 
         if (newContact) {
           const googleResourceName = await createGoogleContact(user.access_token, {
@@ -400,7 +418,8 @@ ${e.body}
             email: personEmail,
             phone: signatureDecision.updates.phone || null,
             phones: signatureDecision.googlePhones,
-            address: person.address,
+            address: signatureAddress,
+            guard: { identity, subject: { name: person.full_name, emails: [personEmail] } },
           });
 
           if (googleResourceName) {
@@ -442,16 +461,25 @@ ${e.body}
       }
 
       // ── Existing contact — enrich missing fields only ──
-      const updates: Record<string, any> = {};
       const logs: any[] = [];
-
-      if (signatureDecision.updates.phone) {
-        updates.phone = signatureDecision.updates.phone;
-        logs.push({ field_updated: "phone", old_value: contact.phone || null, new_value: signatureDecision.updates.phone });
-      }
-      if (signatureDecision.updates.phones) {
-        updates.phones = signatureDecision.updates.phones;
-        updates.all_phones = signatureDecision.updates.all_phones;
+      const filled = fillBlankFields(
+        contact,
+        {
+          phone: signatureDecision.updates.phone || null,
+          phones: signatureDecision.updates.phones || null,
+          all_phones: signatureDecision.updates.all_phones || null,
+          home_address: personWasSender && signatureAddress?.streetAddress ? signatureAddress : null,
+        },
+        ["phone", "phones", "all_phones", "home_address"],
+        "scrape"
+      );
+      if (filled.phone) logs.push({ field_updated: "phone", old_value: contact.phone || null, new_value: filled.phone });
+      if (filled.home_address) {
+        logs.push({
+          field_updated: "home_address",
+          old_value: contact.home_address ? JSON.stringify(contact.home_address) : null,
+          new_value: JSON.stringify(filled.home_address),
+        });
       }
       for (const conflict of signatureDecision.conflicts) {
         logs.push({
@@ -461,26 +489,10 @@ ${e.body}
         });
       }
 
+      const updates: Record<string, any> = { ...filled };
       if (person.email && !contact.email) {
         updates.email = personEmail;
         logs.push({ field_updated: "email", old_value: null, new_value: personEmail });
-      }
-
-      if (person.address?.streetAddress && personWasSender) {
-        const existingAddr = contact.home_address;
-        const missingAddr = !existingAddr || !existingAddr.streetAddress;
-        const missingCity = existingAddr && !existingAddr.city && person.address.city;
-        const missingZip = existingAddr && !existingAddr.zip && person.address.zip;
-
-        if (missingAddr || missingCity || missingZip) {
-          const merged = { ...(existingAddr || {}), ...person.address };
-          updates.home_address = merged;
-          logs.push({
-            field_updated: "home_address",
-            old_value: existingAddr ? JSON.stringify(existingAddr) : null,
-            new_value: JSON.stringify(merged),
-          });
-        }
       }
 
       updates.last_emailed_at = lastEmailDate;
@@ -497,20 +509,19 @@ ${e.body}
         });
       }
 
-      await supabase
-        .from("tom_contacts")
-        .update(updates)
-        .eq("id", contact.id);
+      await updateContact(supabase, contact.id, effectiveUserId, updates);
 
       if (
         user.access_token &&
         contact.google_contact_id &&
         !contact.google_contact_id.startsWith("email_scrape_")
       ) {
+        const keptPhone = !!(filled.phone || filled.phones);
         await updateGoogleContact(user.access_token, contact.google_contact_id, {
-          phones: signatureDecision.googlePhones.length ? signatureDecision.googlePhones : undefined,
-          phone: signatureDecision.googlePhones.length ? undefined : updates.phone,
+          phones: keptPhone && signatureDecision.googlePhones.length ? signatureDecision.googlePhones : undefined,
+          phone: keptPhone && !signatureDecision.googlePhones.length ? filled.phone : undefined,
           address: updates.home_address,
+          guard: { identity, subject: subjectOf(contact) },
         });
       }
 
