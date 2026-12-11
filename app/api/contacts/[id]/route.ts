@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createClient } from "@supabase/supabase-js";
 import { deleteGoogleContact, updateGoogleContact } from "../../../lib/googleContacts";
+import { loadAccountIdentity, scrubForeignAssignment, subjectOf } from "../../../lib/owner-block";
 import { getValidAccessToken } from "../../../lib/google";
 import { logSyncEvent, summarizeFieldsForAudit } from "../../../lib/syncAudit";
 
@@ -84,7 +85,15 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
   const body = await req.json();
 
   // Strip fields that should never be client-writable
-  const { id: _id, user_id: _uid, created_at: _ca, google_resource_name: _grn, ...updates } = body;
+  const { id: _id, user_id: _uid, created_at: _ca, google_resource_name: _grn, ...incoming } = body;
+  const { data: current } = await supabase
+    .from("tom_contacts")
+    .select("full_name, email, all_emails, is_self")
+    .eq("id", id)
+    .eq("user_id", userId)
+    .maybeSingle();
+  const identity = await loadAccountIdentity(supabase, userId);
+  const updates = scrubForeignAssignment(incoming, identity, subjectOf(current || {}));
 
   // Always stamp tom_ai_updated_at so sync knows Humble Hello made the last edit
   updates.tom_ai_updated_at = new Date().toISOString();
@@ -130,7 +139,10 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
         let syncError: string | null = null;
 
         try {
-          const result = await updateGoogleContact(accessToken, googleResourceName, googleUpdates);
+          const result = await updateGoogleContact(accessToken, googleResourceName, {
+            ...googleUpdates,
+            guard: { identity, subject: subjectOf(contact) },
+          });
           syncSuccess = result.success;
           if (!result.success) syncError = result.error || "unknown failure";
         } catch (e: any) {

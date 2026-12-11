@@ -5,6 +5,7 @@ import { getValidAccessToken } from "@/app/lib/google";
 import { updateGoogleContact } from "@/app/lib/googleContacts";
 import { isBlockedEmail } from "@/app/lib/contact-blocklist";
 import { findContactsByEmail } from "@/app/lib/contact-dedupe";
+import { loadAccountIdentity, scrubForeignAssignment, subjectOf } from "@/app/lib/owner-block";
 
 function fmtPhone(raw: string): string {
   if (!raw) return raw;
@@ -51,6 +52,7 @@ export async function GET(req: Request) {
 
   try {
     const accessToken = await getValidAccessToken(userId);
+    const identity = await loadAccountIdentity(supabase, userId);
 
     // Get stored sync token for this user
     const { data: userData } = await supabase
@@ -241,7 +243,7 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
           })) || [];
           if (phonesArray.length > 0) phonesArray[0].primary = true;
 
-          const updates: any = {
+          const updates: any = scrubForeignAssignment({
             last_synced_at: new Date().toISOString(),
             ...(allEmails.length > 0 && {
               all_emails: allEmails,
@@ -257,7 +259,7 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
             ...(googleAddress && { home_address: googleAddress }),
             ...(birthday && { birthday }),
             ...(fullName && { full_name: fullName }),
-          };
+          }, identity, subjectOf(existing));
           await supabase.from("tom_contacts").update(updates).eq("id", existing.id).eq("user_id", userId);
           google_wins++;
         } else {
@@ -279,6 +281,7 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
               notes: existing.notes,
               address: existing.home_address,
               birthday: existing.birthday,
+              guard: { identity, subject: subjectOf(existing) },
             });
           } catch (e) {
             console.error("Push to Google failed:", e);
@@ -313,15 +316,18 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
         }
 
         if (existingByEmail) {
+          const linked = scrubForeignAssignment({
+            // Don't replace a phone Humble Hello already stored. Google can fill a blank.
+            ...(googlePhone && !existingByEmail.phone && { phone: fmtPhone(googlePhone) }),
+            ...(googleCompany && { company: googleCompany }),
+            ...(googleJobTitle && { job_title: googleJobTitle }),
+          }, identity, { name: fixedName, emails: [googleEmail] });
           await supabase
             .from("tom_contacts")
             .update({
               google_resource_name: resourceName,
               last_synced_at: new Date().toISOString(),
-              // Don't replace a phone Humble Hello already stored. Google can fill a blank.
-              ...(googlePhone && !existingByEmail.phone && { phone: fmtPhone(googlePhone) }),
-              ...(googleCompany && { company: googleCompany }),
-              ...(googleJobTitle && { job_title: googleJobTitle }),
+              ...linked,
             })
             .eq("id", existingByEmail.id)
             .eq("user_id", userId);
@@ -342,18 +348,21 @@ const allPhones = person.phoneNumbers?.map((p: any) => p.value).filter(Boolean) 
             })) || [];
             if (phonesArray.length > 0) phonesArray[0].primary = true;
 
+            const fresh = scrubForeignAssignment({
+              email: googleEmail || null,
+              all_emails: allEmails.length > 0 ? allEmails : (googleEmail ? [googleEmail] : []),
+              phone: googlePhone ? fmtPhone(googlePhone) : null,
+              phones: phonesArray,
+              all_phones: allPhones.length > 0 ? allPhones : (googlePhone ? [googlePhone] : []),
+              company: googleCompany || null,
+              job_title: googleJobTitle || null,
+            }, identity, { name: fixedName, emails: [googleEmail] });
             const { data: newContact } = await supabase
               .from("tom_contacts")
               .insert({
                 user_id: userId,
                 full_name: fixedName,
-                email: googleEmail || null,
-                all_emails: allEmails.length > 0 ? allEmails : (googleEmail ? [googleEmail] : []),
-                phone: googlePhone ? fmtPhone(googlePhone) : null,
-                phones: phonesArray,
-                all_phones: allPhones.length > 0 ? allPhones : (googlePhone ? [googlePhone] : []),
-                company: googleCompany || null,
-                job_title: googleJobTitle || null,
+                ...fresh,
                 home_address: googleAddress || null,
                 notes: googleBio || null,
                 birthday: birthday || null,

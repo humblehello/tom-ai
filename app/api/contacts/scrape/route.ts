@@ -4,6 +4,7 @@ import { createClient } from "@supabase/supabase-js";
 import { updateGoogleContact, createGoogleContact } from "../../../lib/googleContacts";
 import { isBlockedEmail } from "@/app/lib/contact-blocklist";
 import { findContactsByEmail, findContactsByName } from "../../../lib/contact-dedupe";
+import { loadAccountIdentity, subjectOf } from "../../../lib/owner-block";
 import {
   collectPhoneOwners,
   extractBodiesFromPayload,
@@ -266,6 +267,7 @@ ${e.body}
       .select("id, full_name, email, all_emails, phone, phones, all_phones, last_emailed_at, deletion_suggested")
       .eq("user_id", effectiveUserId);
 
+    const identity = await loadAccountIdentity(supabase, effectiveUserId);
     const internalEmployees = internalEmployeesFromContacts(allContacts || []);
     const phoneOwners = collectPhoneOwners(allContacts || []);
     const parsesBySender = new Map<string, SignatureParseResult[]>();
@@ -282,6 +284,7 @@ ${e.body}
         subject: email.subject,
         internalEmployees,
         phonesOnOtherContacts: phoneOwners.filter((owner) => (owner.email || "").toLowerCase() !== email.primary_sender_email),
+        accountIdentity: identity,
       });
       const list = parsesBySender.get(email.primary_sender_email) || [];
       list.push(parsed);
@@ -388,6 +391,7 @@ ${e.body}
             phone: signatureDecision.updates.phone || null,
             phones: signatureDecision.googlePhones,
             address: person.address,
+            guard: { identity, subject: { name: person.full_name, emails: [personEmail] } },
           });
 
           if (googleResourceName) {
@@ -498,6 +502,7 @@ ${e.body}
           phones: signatureDecision.googlePhones.length ? signatureDecision.googlePhones : undefined,
           phone: signatureDecision.googlePhones.length ? undefined : updates.phone,
           address: updates.home_address,
+          guard: { identity, subject: subjectOf(contact) },
         });
       }
 
